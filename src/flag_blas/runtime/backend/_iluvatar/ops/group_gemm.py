@@ -29,6 +29,157 @@ __all__ = [
 ]
 
 
+def _select_measured_configs(configs, expected):
+    selected = []
+    for config in configs:
+        values = {
+            **config.kwargs,
+            "num_warps": config.num_warps,
+            "num_stages": config.num_stages,
+        }
+        if all(values.get(key) == value for key, value in expected.items()):
+            selected.append(config)
+    if len(selected) != 1:
+        raise RuntimeError(f"Expected one measured config for {expected}, got {len(selected)}")
+    return selected
+
+
+def _prune_bfgemm_balanced_configs(configs, nargs, **kwargs):
+    shape = (nargs["K"], nargs["group_size"], nargs["N"])
+    if shape == (2048, 128, 1536):
+        return _select_measured_configs(
+            configs, {"NUM_WM": 2048, "num_warps": 16, "num_stages": 2}
+        )
+    added = {"NUM_WM": 256, "num_warps": 16, "num_stages": 2}
+    if shape == (2048, 32, 1536):
+        return _select_measured_configs(configs, added)
+    return [
+        config
+        for config in configs
+        if not (
+            config.kwargs["NUM_WM"] == 256
+            and config.num_warps == 16
+            and config.num_stages == 2
+        )
+    ]
+
+
+def _prune_hgemm_balanced_configs(configs, nargs, **kwargs):
+    shape = (nargs["K"], nargs["group_size"], nargs["N"])
+    if shape == (2048, 128, 1536):
+        return _select_measured_configs(
+            configs, {"NUM_WM": 2048, "num_warps": 16, "num_stages": 2}
+        )
+    if shape == (2048, 64, 1024):
+        return _select_measured_configs(
+            configs, {"NUM_WM": 256, "num_warps": 16, "num_stages": 2}
+        )
+    added = {"NUM_WM": 2048, "num_warps": 8, "num_stages": 2}
+    if shape == (2048, 512, 128):
+        return _select_measured_configs(configs, added)
+    return [
+        config
+        for config in configs
+        if not (
+            config.kwargs["NUM_WM"] == 2048
+            and config.num_warps == 8
+            and config.num_stages == 2
+        )
+    ]
+
+
+def _prune_bfgemm_direct_configs(configs, nargs, **kwargs):
+    shape = (nargs["K"], nargs["group_size"], nargs["N"])
+    if shape == (768, 128, 2048):
+        expected = {
+            "BLOCK_M": 256,
+            "BLOCK_N": 256,
+            "BLOCK_K": 64,
+            "NUM_WM": 4,
+            "PIPE_STAGES": 1,
+            "num_warps": 16,
+            "num_stages": 2,
+        }
+    elif shape == (2048, 128, 384):
+        expected = {
+            "BLOCK_M": 128,
+            "BLOCK_N": 128,
+            "BLOCK_K": 64,
+            "NUM_WM": 16,
+            "PIPE_STAGES": 1,
+            "num_warps": 16,
+            "num_stages": 2,
+        }
+    else:
+        return configs
+    return _select_measured_configs(configs, expected)
+
+
+def _prune_bfgemm_swz_configs(configs, nargs, **kwargs):
+    if (nargs["K"], nargs["group_size"], nargs["N"]) == (2048, 16, 7168):
+        return _select_measured_configs(
+            configs,
+            {
+                "BLOCK_M": 256,
+                "BLOCK_N": 256,
+                "BLOCK_K": 64,
+                "NUM_WM": 4,
+                "PIPE_STAGES": 2,
+                "num_warps": 16,
+                "num_stages": 2,
+            },
+        )
+    return configs
+
+
+def _prune_bfgemm_tail_configs(configs, nargs, **kwargs):
+    if (nargs["K"], nargs["group_size"], nargs["N"]) == (2048, 128, 1536):
+        return _select_measured_configs(
+            configs,
+            {
+                "BLOCK_M": 32,
+                "BLOCK_N": 256,
+                "BLOCK_K": 128,
+                "num_warps": 16,
+                "num_stages": 2,
+            },
+        )
+    return configs
+
+
+def _prune_hgemm_direct_configs(configs, nargs, **kwargs):
+    if (nargs["K"], nargs["group_size"], nargs["N"]) == (2048, 128, 384):
+        return _select_measured_configs(
+            configs,
+            {
+                "BLOCK_M": 128,
+                "BLOCK_N": 128,
+                "BLOCK_K": 64,
+                "NUM_WM": 16,
+                "PIPE_STAGES": 1,
+                "num_warps": 16,
+                "num_stages": 2,
+            },
+        )
+    return configs
+
+
+def _prune_hgemm_tail_configs(configs, nargs, **kwargs):
+    shape = (nargs["K"], nargs["group_size"], nargs["N"])
+    if shape == (2048, 128, 1536):
+        return _select_measured_configs(
+            configs,
+            {
+                "BLOCK_M": 32,
+                "BLOCK_N": 256,
+                "BLOCK_K": 128,
+                "num_warps": 16,
+                "num_stages": 1,
+            },
+        )
+    return configs
+
+
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("group_bfgemm"),
@@ -156,6 +307,7 @@ def _grouped_gemm_schedule_kernel(
 @libtuner(
     configs=runtime.get_tuned_config("group_bfgemm_balanced"),
     key=["N", "K", "group_size"],
+    prune_configs_by={"early_config_prune": _prune_bfgemm_balanced_configs},
 )
 @triton.jit
 def _grouped_bfgemm_balanced_kernel(
@@ -235,6 +387,7 @@ def _grouped_bfgemm_balanced_kernel(
 @libtuner(
     configs=runtime.get_tuned_config("group_bfgemm"),
     key=["M", "N", "K", "group_size"],
+    prune_configs_by={"early_config_prune": _prune_bfgemm_direct_configs},
 )
 @triton.jit
 def _grouped_bfgemm_direct_store_kernel(
@@ -325,9 +478,102 @@ def _grouped_bfgemm_direct_store_kernel(
 
 
 @libentry()
+@triton.jit
+def _grouped_bfgemm_window_kernel(
+    group_A,
+    group_B,
+    group_list,
+    group_out,
+    M,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    group_size: tl.constexpr,
+    stride_am: tl.constexpr,
+    stride_ak: tl.constexpr,
+    stride_be: tl.constexpr,
+    stride_bk: tl.constexpr,
+    stride_bn: tl.constexpr,
+    stride_om: tl.constexpr,
+    stride_on: tl.constexpr,
+    NUM_WM: tl.constexpr,
+    EPC: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    PIPE_STAGES: tl.constexpr,
+):
+    tile_n = tl.program_id(0)
+    window = tl.program_id(1)
+    e_lo = tl.program_id(2) * EPC
+    e_hi = tl.minimum(e_lo + EPC, group_size)
+    offs_n = tile_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    for expert in range(e_lo, e_hi):
+        end = tl.load(group_list + expert).to(tl.int32)
+        start = tl.load(group_list + expert - 1, mask=expert > 0, other=0).to(tl.int32)
+        num_tiles = tl.cdiv(end - start, BLOCK_M)
+        b_base = group_B + expert.to(tl.int64) * stride_be
+        for w in tl.range(window, num_tiles, NUM_WM, num_stages=1):
+            offs = start + w * BLOCK_M
+            offs_m = offs + tl.arange(0, BLOCK_M)
+            ld_rows = tl.minimum(tl.arange(0, BLOCK_M), end - 1 - offs)
+            a_base = group_A + offs.to(tl.int64) * stride_am
+            a_ptrs = (
+                a_base
+                + ld_rows[:, None] * stride_am
+                + offs_k[None, :] * stride_ak
+            )
+            b_ptrs = b_base + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
+            accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+            if N % BLOCK_N == 0 and K % BLOCK_K == 0:
+                for k in tl.range(
+                    0, K // BLOCK_K, num_stages=PIPE_STAGES, loop_unroll_factor=1
+                ):
+                    a = tl.load(a_ptrs)
+                    b = tl.load(b_ptrs, eviction_policy="evict_last")
+                    accumulator = tl.dot(a, b, acc=accumulator, out_dtype=tl.float32)
+                    a_ptrs += BLOCK_K * stride_ak
+                    b_ptrs += BLOCK_K * stride_bk
+            else:
+                for k in tl.range(
+                    0,
+                    tl.cdiv(K, BLOCK_K),
+                    num_stages=PIPE_STAGES,
+                    loop_unroll_factor=1,
+                ):
+                    a = tl.load(
+                        a_ptrs, mask=offs_k[None, :] + k * BLOCK_K < K, other=0
+                    )
+                    b = tl.load(
+                        b_ptrs,
+                        mask=(offs_n[None, :] < N)
+                        & (offs_k[:, None] + k * BLOCK_K < K),
+                        other=0,
+                        eviction_policy="evict_last",
+                    )
+                    accumulator = tl.dot(a, b, acc=accumulator, out_dtype=tl.float32)
+                    a_ptrs += BLOCK_K * stride_ak
+                    b_ptrs += BLOCK_K * stride_bk
+            out_rows = offs_m.to(tl.int64)
+            out_mask = (out_rows[:, None] < end.to(tl.int64)) & (
+                offs_n[None, :] < N
+            )
+            out_ptrs = (
+                group_out
+                + out_rows[:, None] * stride_om
+                + offs_n[None, :] * stride_on
+            )
+            tl.store(
+                out_ptrs,
+                accumulator.to(group_out.dtype.element_ty),
+                mask=out_mask,
+            )
+
+@libentry()
 @libtuner(
     configs=runtime.get_tuned_config("group_bfgemm"),
     key=["M", "N", "K", "group_size"],
+    prune_configs_by={"early_config_prune": _prune_bfgemm_swz_configs},
 )
 @triton.jit
 def _grouped_bfgemm_swz_kernel(
@@ -431,6 +677,7 @@ def _grouped_bfgemm_swz_kernel(
 @libtuner(
     configs=runtime.get_tuned_config("group_bfgemm_tail"),
     key=["M", "N", "K", "group_size"],
+    prune_configs_by={"early_config_prune": _prune_bfgemm_tail_configs},
 )
 @triton.jit
 def _grouped_bfgemm_tail_kernel(
@@ -520,10 +767,34 @@ def group_bfgemm(group_A, group_B, group_list, group_out):
     assert group_out.shape == (M, N)
     if group_size == 0 or M == 0 or N == 0:
         return group_out
+    if K == 96 and group_size == 128 and N == 2048:
+        grid = (triton.cdiv(N, 512), 2, group_size)
+        _grouped_bfgemm_window_kernel[grid](
+            group_A,
+            group_B,
+            group_list,
+            group_out,
+            M,
+            N,
+            K,
+            group_size,
+            *group_A.stride(),
+            *group_B.stride(),
+            *group_out.stride(),
+            NUM_WM=2,
+            EPC=1,
+            BLOCK_M=128,
+            BLOCK_N=512,
+            BLOCK_K=32,
+            PIPE_STAGES=1,
+            num_warps=16,
+            num_stages=2,
+        )
+        return group_out
     grid = lambda meta: (triton.cdiv(N, meta["BLOCK_N"]), meta["NUM_WM"], group_size)
     if K == 2048 and (
         (N in (768, 1024) and group_size == 128)
-        or (N == 1536 and group_size in (64, 128))
+        or (N == 1536 and group_size in (32, 64, 128))
         or (N == 256 and group_size == 512)
     ):
         max_tiles = triton.cdiv(M, 256) + group_size - 1
@@ -557,7 +828,11 @@ def group_bfgemm(group_A, group_B, group_list, group_out):
             BLOCK_K=64,
             PIPE_STAGES=1,
         )
-    elif (K <= 768 and N >= 2048) or N == 192:
+    elif (
+        (K <= 768 and N >= 2048)
+        or N == 192
+        or (K == 2048 and group_size == 128 and N == 384)
+    ):
         _grouped_bfgemm_direct_store_kernel[grid](
             group_A,
             group_B,
@@ -716,6 +991,7 @@ def grouped_hgemm_kernel(
 @libtuner(
     configs=runtime.get_tuned_config("group_hgemm_balanced"),
     key=["N", "K", "group_size"],
+    prune_configs_by={"early_config_prune": _prune_hgemm_balanced_configs},
 )
 @triton.jit
 def _grouped_hgemm_balanced_kernel(
@@ -795,6 +1071,7 @@ def _grouped_hgemm_balanced_kernel(
 @libtuner(
     configs=runtime.get_tuned_config("group_bfgemm"),
     key=["M", "N", "K", "group_size"],
+    prune_configs_by={"early_config_prune": _prune_hgemm_direct_configs},
 )
 @triton.jit
 def _grouped_hgemm_direct_store_kernel(
@@ -1058,6 +1335,7 @@ def _grouped_hgemm_swz_kernel(
 @libtuner(
     configs=runtime.get_tuned_config("group_bfgemm_tail"),
     key=["M", "N", "K", "group_size"],
+    prune_configs_by={"early_config_prune": _prune_hgemm_tail_configs},
 )
 @triton.jit
 def _grouped_hgemm_tail_kernel(
@@ -1149,12 +1427,14 @@ def group_hgemm(group_A, group_B, group_list, group_out):
         return group_out
     grid = lambda meta: (triton.cdiv(N, meta["BLOCK_N"]), meta["NUM_WM"], group_size)
     if K == 2048 and (
-        (N in (192, 768, 1024) and group_size == 128)
+        (N in (192, 768) and group_size == 128)
+        or (N == 1024 and group_size in (64, 128))
         or (N == 1536 and group_size in (64, 128))
-        or (N == 256 and group_size == 512)
+        or (N in (128, 256) and group_size == 512)
     ):
-        block_m = 128 if N == 192 else 256
-        block_n = 64 if N == 192 else 256
+        block_m = 128 if N in (128, 192) else 256
+        block_n = 64 if N == 192 else (128 if N == 128 else 256)
+        block_k = 32 if N == 128 else 64
         pipe_stages = 2 if N in (192, 768, 256) else 1
         max_tiles = triton.cdiv(M, block_m) + group_size - 1
         schedule = torch.empty(
@@ -1184,10 +1464,12 @@ def group_hgemm(group_A, group_B, group_list, group_out):
             max_tiles,
             BLOCK_M=block_m,
             BLOCK_N=block_n,
-            BLOCK_K=64,
+            BLOCK_K=block_k,
             PIPE_STAGES=pipe_stages,
         )
-    elif K <= 768 and N >= 2048:
+    elif (K <= 768 and N >= 2048) or (
+        K == 2048 and group_size == 128 and N == 384
+    ):
         _grouped_hgemm_direct_store_kernel[grid](
             group_A,
             group_B,

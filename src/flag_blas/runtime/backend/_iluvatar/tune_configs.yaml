@@ -4407,7 +4407,14 @@ group_bfgemm:
     num_stages: 2
     num_warps: 8
 
+  - META: {BLOCK_M: 128, BLOCK_N: 128, BLOCK_K: 64, NUM_WM: 16, PIPE_STAGES: 1}
+    num_stages: 2
+    num_warps: 16
+
 group_bfgemm_balanced:
+  - META: {NUM_WM: 256}
+    num_stages: 2
+    num_warps: 16
   - META: {NUM_WM: 2048}
     num_stages: 2
     num_warps: 16
@@ -4421,6 +4428,9 @@ group_hgemm_balanced:
     num_warps: 16
   - META: {NUM_WM: 1024}
     num_stages: 1
+    num_warps: 8
+  - META: {NUM_WM: 2048}
+    num_stages: 2
     num_warps: 8
   - META: {NUM_WM: 2048}
     num_stages: 2
