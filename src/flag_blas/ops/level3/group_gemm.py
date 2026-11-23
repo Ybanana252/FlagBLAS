@@ -103,6 +103,35 @@ def get_autotune_config_tf32(pre_hook=None):
     ]
 
 
+def get_autotune_config_i8(pre_hook=None):
+    return [
+        triton.Config(
+            {"BLOCK_M": 256, "BLOCK_N": 64, "BLOCK_K": 128, "GROUP_M": 8},
+            num_stages=3,
+            num_warps=4,
+            pre_hook=pre_hook,
+        ),
+        triton.Config(
+            {"BLOCK_M": 256, "BLOCK_N": 64, "BLOCK_K": 128, "GROUP_M": 8},
+            num_stages=4,
+            num_warps=4,
+            pre_hook=pre_hook,
+        ),
+        triton.Config(
+            {"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 64, "GROUP_M": 8},
+            num_stages=3,
+            num_warps=8,
+            pre_hook=pre_hook,
+        ),
+        triton.Config(
+            {"BLOCK_M": 128, "BLOCK_N": 64, "BLOCK_K": 64, "GROUP_M": 8},
+            num_stages=4,
+            num_warps=4,
+            pre_hook=pre_hook,
+        ),
+    ]
+
+
 @libentry()
 @libtuner(configs=get_autotune_config(), key=["M", "N", "K"])
 @triton.jit
@@ -715,3 +744,198 @@ def group_mm(A: torch.Tensor, B: torch.Tensor, offs: torch.Tensor) -> torch.Tens
     )
 
     return C
+
+
+@libentry()
+@libtuner(configs=get_autotune_config_i8(), key=["M", "N", "K", "RECAST"])
+@triton.jit
+def grouped_i8gemm_kernel(
+    A,
+    B,
+    C,
+    offs,
+    i_scales,
+    w_scales,
+    num_groups: tl.constexpr,
+    M,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    stride_am: tl.constexpr,
+    stride_ak: tl.constexpr,
+    stride_bk: tl.constexpr,
+    stride_bn: tl.constexpr,
+    stride_cm: tl.constexpr,
+    stride_cn: tl.constexpr,
+    stride_is: tl.constexpr,
+    stride_we: tl.constexpr,
+    stride_wn: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    DEQUANT: tl.constexpr,
+    RECAST: tl.constexpr,
+):
+    total_grid = tl.num_programs(axis=0)
+    tile_idx = tl.program_id(axis=0)
+    num_n_tiles = tl.cdiv(N, BLOCK_N)
+    last_problem_end = 0
+    group_start = 0
+    group_end = 0
+
+    for group_idx in tl.range(num_groups):
+        group_end = tl.load(offs + group_idx).to(tl.int32)
+        m = group_end - group_start
+        num_m_tiles = tl.cdiv(m, BLOCK_M)
+        num_tiles = num_m_tiles * num_n_tiles
+
+        current_problem_end = last_problem_end + num_tiles
+        if tile_idx >= last_problem_end and tile_idx < current_problem_end:
+            loop_count = (current_problem_end - tile_idx + total_grid - 1) // total_grid
+            for _ in tl.range(loop_count):
+                tile_idx_in_gemm = tile_idx - last_problem_end
+                tile_m_idx, tile_n_idx = grouped_launch(
+                    tile_idx_in_gemm, m, N, BLOCK_M, BLOCK_N, GROUP_M
+                )
+
+                offs_am = group_start + tile_m_idx * BLOCK_M
+                offs_bn = tile_n_idx * BLOCK_N
+                offs_bk = group_idx * K
+
+                a_block_ptr = tl.make_block_ptr(
+                    base=A,
+                    shape=(M, K),
+                    strides=(stride_am, stride_ak),
+                    offsets=(offs_am, 0),
+                    block_shape=(BLOCK_M, BLOCK_K),
+                    order=(1, 0),
+                )
+
+                b_block_ptr = tl.make_block_ptr(
+                    base=B,
+                    shape=(num_groups * K, N),
+                    strides=(stride_bk, stride_bn),
+                    offsets=(offs_bk, offs_bn),
+                    block_shape=(BLOCK_K, BLOCK_N),
+                    order=(1, 0),
+                )
+
+                if RECAST:
+                    accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+                else:
+                    accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int32)
+
+                for k in tl.range(0, tl.cdiv(K, BLOCK_K)):
+                    a = tl.load(a_block_ptr, boundary_check=(0, 1))
+                    b = tl.load(b_block_ptr, boundary_check=(0, 1))
+                    if RECAST:
+                        accumulator = tl.dot(
+                            a.to(tl.bfloat16),
+                            b.to(tl.bfloat16),
+                            acc=accumulator,
+                        )
+                    else:
+                        accumulator = tl.dot(a, b, acc=accumulator, out_dtype=tl.int32)
+
+                    a_block_ptr = tl.advance(a_block_ptr, (0, BLOCK_K))
+                    b_block_ptr = tl.advance(b_block_ptr, (BLOCK_K, 0))
+
+                offs_m = offs_am + tl.arange(0, BLOCK_M)
+                offs_n = offs_bn + tl.arange(0, BLOCK_N)
+                if DEQUANT:
+                    i_scale = tl.load(
+                        i_scales + offs_m.to(tl.int64) * stride_is,
+                        mask=offs_m < group_end,
+                        other=0.0,
+                    )
+                    w_scale = tl.load(
+                        w_scales + group_idx.to(tl.int64) * stride_we + offs_n * stride_wn,
+                        mask=offs_n < N,
+                        other=0.0,
+                    )
+                    c = (
+                        accumulator.to(tl.float32) * i_scale[:, None] * w_scale[None, :]
+                    ).to(C.dtype.element_ty)
+                else:
+                    c = accumulator
+
+                c_ptrs = (
+                    C
+                    + stride_cm * offs_m.to(tl.int64)[:, None]
+                    + stride_cn * offs_n[None, :]
+                )
+                c_mask = (offs_m[:, None] < group_end) & (offs_n[None, :] < N)
+                tl.store(c_ptrs, c, mask=c_mask)
+
+                tile_idx += total_grid
+
+        last_problem_end = current_problem_end
+        group_start = group_end
+
+
+def group_i8gemm(
+    group_A,
+    group_B,
+    group_list,
+    group_out,
+    i_scales=None,
+    w_scales=None,
+    use_recast=None,
+):
+    assert group_A.ndim == 2 and group_B.ndim == 3 and group_list.ndim == 1
+    assert group_A.dtype == torch.int8 and group_B.dtype == torch.int8
+    M, K = group_A.shape
+
+    num_groups, BK, N = group_B.shape
+    strideBK, strideBN = group_B.stride(1), group_B.stride(2)
+
+    assert BK == K
+    assert num_groups == group_list.numel()
+    assert group_out.shape == (M, N)
+    if group_out.dtype == torch.int32:
+        dequant = False
+        assert i_scales is None and w_scales is None
+    else:
+        assert group_out.dtype.is_floating_point
+        dequant = True
+        assert i_scales is not None and w_scales is not None
+        assert i_scales.shape == (M,) and w_scales.shape == (num_groups, N)
+    recast = dequant if use_recast is None else use_recast
+    assert not (recast and not dequant)
+    if num_groups == 0 or M == 0 or N == 0:
+        return group_out
+
+    if i_scales is None:
+        i_scales = group_list
+        w_scales = group_list
+        stride_is, stride_we, stride_wn = 1, 1, 1
+    else:
+        stride_is = i_scales.stride(0)
+        stride_we, stride_wn = w_scales.stride()
+
+    NUM_SMS = torch.cuda.get_device_properties("cuda").multi_processor_count
+    grouped_i8gemm_kernel[(NUM_SMS,)](
+        group_A,
+        group_B,
+        group_out,
+        group_list,
+        i_scales,
+        w_scales,
+        num_groups,
+        M,
+        N,
+        K,
+        group_A.stride(0),
+        group_A.stride(1),
+        strideBK,
+        strideBN,
+        group_out.stride(0),
+        group_out.stride(1),
+        stride_is,
+        stride_we,
+        stride_wn,
+        DEQUANT=dequant,
+        RECAST=recast,
+    )
+
+    return group_out

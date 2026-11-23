@@ -14,7 +14,7 @@
 from .bfgemm import bfgemm
 from .cgemm import cgemm
 from .dgemm import dgemm
-from .group_gemm import group_bfgemm, group_hgemm, group_mm, group_tf32gemm
+from .group_gemm import group_bfgemm, group_hgemm, group_i8gemm, group_mm, group_tf32gemm
 from .hgemm import hgemm
 from .sgemm import sgemm
 from .trmm import CUBLAS_SIDE_LEFT, CUBLAS_SIDE_RIGHT, ctrmm, dtrmm, strmm, ztrmm
@@ -30,6 +30,7 @@ __all__ = [
     "group_mm",
     "group_hgemm",
     "group_bfgemm",
+    "group_i8gemm",
     "group_tf32gemm",
     "CUBLAS_SIDE_LEFT",
     "CUBLAS_SIDE_RIGHT",

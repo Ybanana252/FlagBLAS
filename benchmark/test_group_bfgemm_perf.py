@@ -1359,6 +1359,67 @@ class PpuGroupGemmBenchmark(GroupGemmBenchmark):
         return io_amount * 1e-9 / (latency * 1e-3)
 
 
+def torch_int8_grouped_loop(group_A, group_B, group_list, out_int32, m_list=None, **kwargs):
+    K = group_A.shape[1]
+    start = 0
+    for e, mg in enumerate(m_list):
+        m_pad = max(32, (mg + 31) // 32 * 32)
+        if m_pad == mg:
+            out_int32[start : start + mg] = torch._int_mm(
+                group_A[start : start + mg], group_B[e]
+            )
+        else:
+            a_pad = torch.zeros(m_pad, K, dtype=group_A.dtype, device=group_A.device)
+            a_pad[:mg].copy_(group_A[start : start + mg])
+            out_int32[start : start + mg] = torch._int_mm(a_pad, group_B[e])[:mg]
+        start += mg
+    return out_int32
+
+
+def gems_group_i8gemm_wrapper(group_A, group_B, group_list, out_int32, **kwargs):
+    return flag_blas.group_i8gemm(group_A, group_B, group_list, out_int32)
+
+
+class Int8GroupGemmBenchmark(GroupGemmBenchmark):
+    def get_input_iter(self, cur_dtype) -> Generator:
+        random.seed(SEED)
+        for k, e, n in self.shapes:
+            m_list = [random.randint(1, 4096) for _ in range(e)]
+            total_M = sum(m_list)
+            group_A = torch.randint(
+                -16, 16, (total_M, k), dtype=cur_dtype, device=self.device
+            )
+            group_B = torch.randint(
+                -16, 16, (e, k, n), dtype=cur_dtype, device=self.device
+            )
+            group_list = torch.tensor(
+                m_list, dtype=torch.int32, device=self.device
+            ).cumsum(0, dtype=torch.int32)
+            out_int32 = torch.empty(total_M, n, dtype=torch.int32, device=self.device)
+
+            yield group_A, group_B, group_list, out_int32, {
+                "m_list": m_list,
+                "group_size": e,
+                "M": total_M,
+                "N": n,
+                "K": k,
+            }
+
+    def get_tflops(self, op, *args, **kwargs):
+        group_A, group_B = args[0], args[1]
+        return 2 * group_A.shape[0] * group_B.shape[1] * group_B.shape[2]
+
+    def get_gbps(self, args, latency):
+        group_A, group_B, group_list, out_int32 = args[:4]
+        io_amount = (
+            shape_utils.size_in_bytes(group_A)
+            + shape_utils.size_in_bytes(group_B)
+            + shape_utils.size_in_bytes(group_list)
+            + shape_utils.size_in_bytes(out_int32)
+        )
+        return io_amount * 1e-9 / (latency * 1e-3)
+
+
 @pytest.mark.group_gemm
 def test_perf_group_gemm_bf16():
     if IS_PPU:
@@ -1459,3 +1520,31 @@ def test_perf_group_gemm_bf16():
                 gems_result = gems_group_gemm_wrapper(A, B, C.clone(), offs, **kwargs)
                 bench.validate_results(torch_result, gems_result, 1, tolerance=1e-2)
         bench.run()
+
+
+@pytest.mark.group_gemm
+def test_perf_group_gemm_int8():
+    if (
+        IS_ASCEND
+        or IS_ILUVATAR
+        or IS_MTHREADS
+        or IS_PPU
+        or IS_HYGPON
+    ):
+        pytest.skip("int8 group GEMM benchmark not yet wired for this vendor")
+    bench = Int8GroupGemmBenchmark(
+        op_name="group_gemm",
+        torch_op=torch_int8_grouped_loop,
+        gems_op=gems_group_i8gemm_wrapper,
+        dtypes=[torch.int8],
+    )
+    bench.init_user_config()
+    for cur_dtype in bench.to_bench_dtypes:
+        for A, B, group_list, out_int32, kwargs in bench.get_input_iter(cur_dtype):
+            base_result = torch_int8_grouped_loop(A, B, group_list, out_int32, **kwargs)
+            base_result = base_result.clone()
+            gems_result = gems_group_i8gemm_wrapper(
+                A, B, group_list, out_int32, **kwargs
+            )
+            bench.validate_results(base_result, gems_result, 1)
+    bench.run()

@@ -21,6 +21,7 @@ if triton.__version__ >= "3.5":
     from .group_gemm import (  # noqa: F401
         group_bfgemm,
         group_hgemm,
+        group_i8gemm,
         group_mm,
         group_tf32gemm,
     )
