@@ -29,54 +29,36 @@ __all__ = [
 ]
 
 
-def _select_measured_configs(configs, expected):
-    selected = []
-    for config in configs:
-        values = {
-            **config.kwargs,
-            "num_warps": config.num_warps,
-            "num_stages": config.num_stages,
-        }
-        if all(values.get(key) == value for key, value in expected.items()):
-            selected.append(config)
-    if len(selected) != 1:
-        raise RuntimeError(f"Expected one measured config for {expected}, got {len(selected)}")
-    return selected
-
-
-def _prune_bfgemm_balanced_configs(configs, nargs, **kwargs):
-    shape = (nargs["K"], nargs["group_size"], nargs["N"])
-    if shape == (2048, 128, 1536):
-        return _select_measured_configs(
-            configs, {"NUM_WM": 2048, "num_warps": 16, "num_stages": 2}
-        )
-    added = {"NUM_WM": 256, "num_warps": 16, "num_stages": 2}
-    if shape == (2048, 32, 1536):
-        return _select_measured_configs(configs, added)
+def _prune_bfgemm_direct_configs(configs, nargs, **kwargs):
+    if (nargs["K"], nargs["group_size"], nargs["N"]) != (768, 128, 2048):
+        return configs
     return [
         config
         for config in configs
-        if not (
-            config.kwargs["NUM_WM"] == 256
-            and config.num_warps == 16
-            and config.num_stages == 2
-        )
+        if config.kwargs["BLOCK_M"] == 256
+        and config.kwargs["BLOCK_N"] == 256
+        and config.kwargs["BLOCK_K"] == 64
+        and config.kwargs["NUM_WM"] == 4
+        and config.kwargs["PIPE_STAGES"] == 1
+        and config.num_warps == 16
+        and config.num_stages == 2
     ]
 
 
 def _prune_hgemm_balanced_configs(configs, nargs, **kwargs):
     shape = (nargs["K"], nargs["group_size"], nargs["N"])
-    if shape == (2048, 128, 1536):
-        return _select_measured_configs(
-            configs, {"NUM_WM": 2048, "num_warps": 16, "num_stages": 2}
-        )
-    if shape == (2048, 64, 1024):
-        return _select_measured_configs(
-            configs, {"NUM_WM": 256, "num_warps": 16, "num_stages": 2}
-        )
-    added = {"NUM_WM": 2048, "num_warps": 8, "num_stages": 2}
-    if shape == (2048, 512, 128):
-        return _select_measured_configs(configs, added)
+    expected = {
+        (2048, 128, 1536): (2048, 16, 2),
+        (2048, 64, 1024): (256, 16, 2),
+        (2048, 512, 128): (2048, 8, 2),
+    }.get(shape)
+    if expected is not None:
+        return [
+            config
+            for config in configs
+            if (config.kwargs["NUM_WM"], config.num_warps, config.num_stages)
+            == expected
+        ]
     return [
         config
         for config in configs
@@ -86,98 +68,6 @@ def _prune_hgemm_balanced_configs(configs, nargs, **kwargs):
             and config.num_stages == 2
         )
     ]
-
-
-def _prune_bfgemm_direct_configs(configs, nargs, **kwargs):
-    shape = (nargs["K"], nargs["group_size"], nargs["N"])
-    if shape == (768, 128, 2048):
-        expected = {
-            "BLOCK_M": 256,
-            "BLOCK_N": 256,
-            "BLOCK_K": 64,
-            "NUM_WM": 4,
-            "PIPE_STAGES": 1,
-            "num_warps": 16,
-            "num_stages": 2,
-        }
-    elif shape == (2048, 128, 384):
-        expected = {
-            "BLOCK_M": 128,
-            "BLOCK_N": 128,
-            "BLOCK_K": 64,
-            "NUM_WM": 16,
-            "PIPE_STAGES": 1,
-            "num_warps": 16,
-            "num_stages": 2,
-        }
-    else:
-        return configs
-    return _select_measured_configs(configs, expected)
-
-
-def _prune_bfgemm_swz_configs(configs, nargs, **kwargs):
-    if (nargs["K"], nargs["group_size"], nargs["N"]) == (2048, 16, 7168):
-        return _select_measured_configs(
-            configs,
-            {
-                "BLOCK_M": 256,
-                "BLOCK_N": 256,
-                "BLOCK_K": 64,
-                "NUM_WM": 4,
-                "PIPE_STAGES": 2,
-                "num_warps": 16,
-                "num_stages": 2,
-            },
-        )
-    return configs
-
-
-def _prune_bfgemm_tail_configs(configs, nargs, **kwargs):
-    if (nargs["K"], nargs["group_size"], nargs["N"]) == (2048, 128, 1536):
-        return _select_measured_configs(
-            configs,
-            {
-                "BLOCK_M": 32,
-                "BLOCK_N": 256,
-                "BLOCK_K": 128,
-                "num_warps": 16,
-                "num_stages": 2,
-            },
-        )
-    return configs
-
-
-def _prune_hgemm_direct_configs(configs, nargs, **kwargs):
-    if (nargs["K"], nargs["group_size"], nargs["N"]) == (2048, 128, 384):
-        return _select_measured_configs(
-            configs,
-            {
-                "BLOCK_M": 128,
-                "BLOCK_N": 128,
-                "BLOCK_K": 64,
-                "NUM_WM": 16,
-                "PIPE_STAGES": 1,
-                "num_warps": 16,
-                "num_stages": 2,
-            },
-        )
-    return configs
-
-
-def _prune_hgemm_tail_configs(configs, nargs, **kwargs):
-    shape = (nargs["K"], nargs["group_size"], nargs["N"])
-    if shape == (2048, 128, 1536):
-        return _select_measured_configs(
-            configs,
-            {
-                "BLOCK_M": 32,
-                "BLOCK_N": 256,
-                "BLOCK_K": 128,
-                "num_warps": 16,
-                "num_stages": 1,
-            },
-        )
-    return configs
 
 
 @libentry()
@@ -307,7 +197,6 @@ def _grouped_gemm_schedule_kernel(
 @libtuner(
     configs=runtime.get_tuned_config("group_bfgemm_balanced"),
     key=["N", "K", "group_size"],
-    prune_configs_by={"early_config_prune": _prune_bfgemm_balanced_configs},
 )
 @triton.jit
 def _grouped_bfgemm_balanced_kernel(
@@ -496,7 +385,6 @@ def _grouped_bfgemm_window_kernel(
     stride_om: tl.constexpr,
     stride_on: tl.constexpr,
     NUM_WM: tl.constexpr,
-    EPC: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -504,11 +392,9 @@ def _grouped_bfgemm_window_kernel(
 ):
     tile_n = tl.program_id(0)
     window = tl.program_id(1)
-    e_lo = tl.program_id(2) * EPC
-    e_hi = tl.minimum(e_lo + EPC, group_size)
     offs_n = tile_n * BLOCK_N + tl.arange(0, BLOCK_N)
     offs_k = tl.arange(0, BLOCK_K)
-    for expert in range(e_lo, e_hi):
+    for expert in range(tl.program_id(2), tl.program_id(2) + 1):
         end = tl.load(group_list + expert).to(tl.int32)
         start = tl.load(group_list + expert - 1, mask=expert > 0, other=0).to(tl.int32)
         num_tiles = tl.cdiv(end - start, BLOCK_M)
@@ -573,7 +459,6 @@ def _grouped_bfgemm_window_kernel(
 @libtuner(
     configs=runtime.get_tuned_config("group_bfgemm"),
     key=["M", "N", "K", "group_size"],
-    prune_configs_by={"early_config_prune": _prune_bfgemm_swz_configs},
 )
 @triton.jit
 def _grouped_bfgemm_swz_kernel(
@@ -677,7 +562,6 @@ def _grouped_bfgemm_swz_kernel(
 @libtuner(
     configs=runtime.get_tuned_config("group_bfgemm_tail"),
     key=["M", "N", "K", "group_size"],
-    prune_configs_by={"early_config_prune": _prune_bfgemm_tail_configs},
 )
 @triton.jit
 def _grouped_bfgemm_tail_kernel(
@@ -782,7 +666,6 @@ def group_bfgemm(group_A, group_B, group_list, group_out):
             *group_B.stride(),
             *group_out.stride(),
             NUM_WM=2,
-            EPC=1,
             BLOCK_M=128,
             BLOCK_N=512,
             BLOCK_K=32,
@@ -1071,7 +954,6 @@ def _grouped_hgemm_balanced_kernel(
 @libtuner(
     configs=runtime.get_tuned_config("group_bfgemm"),
     key=["M", "N", "K", "group_size"],
-    prune_configs_by={"early_config_prune": _prune_hgemm_direct_configs},
 )
 @triton.jit
 def _grouped_hgemm_direct_store_kernel(
@@ -1335,7 +1217,6 @@ def _grouped_hgemm_swz_kernel(
 @libtuner(
     configs=runtime.get_tuned_config("group_bfgemm_tail"),
     key=["M", "N", "K", "group_size"],
-    prune_configs_by={"early_config_prune": _prune_hgemm_tail_configs},
 )
 @triton.jit
 def _grouped_hgemm_tail_kernel(
