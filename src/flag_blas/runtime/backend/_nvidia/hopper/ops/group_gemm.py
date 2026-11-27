@@ -5,6 +5,7 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 
 from flag_blas import runtime
 from flag_blas.ops.level3.group_gemm import (
+    _prune_i8gemm_configs,
     get_autotune_config,
     get_autotune_config_i8,
     grouped_bfgemm_kernel,
@@ -702,6 +703,7 @@ def grouped_mm_tma_kernel(
 @libtuner(
     configs=get_autotune_config_i8(matmul_tma_set_block_size_hook),
     key=["M", "N", "K", "RECAST"],
+    prune_configs_by={"early_config_prune": _prune_i8gemm_configs},
 )
 @triton.jit
 def grouped_i8gemm_tma_kernel(

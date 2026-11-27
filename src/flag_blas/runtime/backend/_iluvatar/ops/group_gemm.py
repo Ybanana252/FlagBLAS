@@ -12,13 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import torch
 import triton
 import triton.language as tl
 
 from flag_blas import runtime
 from flag_blas.utils import libentry, libtuner
 
-__all__ = ["grouped_bfgemm_kernel", "group_bfgemm"]
+__all__ = [
+    "grouped_bfgemm_kernel",
+    "group_bfgemm",
+    "grouped_i8gemm_kernel",
+    "group_i8gemm",
+]
 
 
 def _prune_group_bfgemm_configs(configs, named_args, **kwargs):
@@ -1171,5 +1177,161 @@ def group_tf32gemm(group_A, group_B, group_list, group_out):
         *group_A.stride(),
         *group_B.stride(),
         *group_out.stride(),
+    )
+    return group_out
+
+
+@libentry()
+@libtuner(
+    configs=runtime.get_tuned_config("group_i8gemm"),
+    key=["M", "N", "K", "group_size"],
+)
+@triton.jit
+def grouped_i8gemm_kernel(
+    group_A,
+    group_B,
+    group_list,
+    group_out,
+    i_scales,
+    w_scales,
+    M,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    group_size: tl.constexpr,
+    stride_am: tl.constexpr,
+    stride_ak: tl.constexpr,
+    stride_be: tl.constexpr,
+    stride_bk: tl.constexpr,
+    stride_bn: tl.constexpr,
+    stride_om: tl.constexpr,
+    stride_on: tl.constexpr,
+    stride_is: tl.constexpr,
+    stride_we: tl.constexpr,
+    stride_wn: tl.constexpr,
+    NUM_WM: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    DEQUANT: tl.constexpr,
+):
+    tile_n = tl.program_id(0)
+    window = tl.program_id(1)
+    expert = tl.program_id(2)
+    end = tl.load(group_list + expert).to(tl.int32)
+    start = tl.load(group_list + expert - 1, mask=expert > 0, other=0).to(tl.int32)
+    num_tiles = tl.cdiv(end - start, BLOCK_M)
+    offs_n = tile_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    b_base = group_B + expert.to(tl.int64) * stride_be
+    for w in range(window, num_tiles, NUM_WM):
+        offs = start + w * BLOCK_M
+        offs_m = offs + tl.arange(0, BLOCK_M)
+        row_mask = offs_m < end
+        ld_rows = tl.minimum(tl.arange(0, BLOCK_M), end - 1 - offs)
+        a_base = group_A + offs.to(tl.int64) * stride_am
+        a_ptrs = a_base + ld_rows[:, None] * stride_am + offs_k[None, :] * stride_ak
+        b_ptrs = b_base + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
+        accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int32)
+        if N % BLOCK_N == 0 and K % BLOCK_K == 0:
+            for k in range(0, K // BLOCK_K):
+                a = tl.load(a_ptrs)
+                b = tl.load(b_ptrs)
+                accumulator = tl.dot(a, b, accumulator, out_dtype=tl.int32)
+                a_ptrs += BLOCK_K * stride_ak
+                b_ptrs += BLOCK_K * stride_bk
+        else:
+            for k in range(0, tl.cdiv(K, BLOCK_K)):
+                a = tl.load(
+                    a_ptrs,
+                    mask=(offs_k[None, :] + k * BLOCK_K < K),
+                    other=0,
+                )
+                b = tl.load(
+                    b_ptrs,
+                    mask=(offs_n[None, :] < N) & (offs_k[:, None] + k * BLOCK_K < K),
+                    other=0,
+                )
+                accumulator = tl.dot(a, b, accumulator, out_dtype=tl.int32)
+                a_ptrs += BLOCK_K * stride_ak
+                b_ptrs += BLOCK_K * stride_bk
+        out_rows = offs_m.to(tl.int64)
+        out_ptrs = (
+            group_out + out_rows[:, None] * stride_om + offs_n[None, :] * stride_on
+        )
+        out_mask = row_mask[:, None] & (offs_n[None, :] < N)
+        if DEQUANT:
+            i_scale = tl.load(i_scales + out_rows * stride_is, mask=row_mask, other=0.0)
+            w_scale = tl.load(
+                w_scales + expert.to(tl.int64) * stride_we + offs_n * stride_wn,
+                mask=offs_n < N,
+                other=0.0,
+            )
+            result = (
+                accumulator.to(tl.float32) * i_scale[:, None] * w_scale[None, :]
+            ).to(group_out.dtype.element_ty)
+        else:
+            result = accumulator
+        tl.store(out_ptrs, result, mask=out_mask)
+
+
+def group_i8gemm(
+    group_A,
+    group_B,
+    group_list,
+    group_out,
+    i_scales=None,
+    w_scales=None,
+    use_recast=None,
+):
+    assert group_A.ndim == 2 and group_B.ndim == 3 and group_list.ndim == 1
+    assert group_A.dtype == torch.int8 and group_B.dtype == torch.int8
+    M, K = group_A.shape
+    group_size, N, BK = group_B.shape
+    assert BK == K
+    assert group_list.numel() == group_size
+    assert group_out.shape == (M, N)
+    if group_out.dtype == torch.int32:
+        dequant = False
+        assert i_scales is None and w_scales is None
+    else:
+        assert group_out.dtype.is_floating_point
+        dequant = True
+        assert i_scales is not None and w_scales is not None
+        assert i_scales.shape == (M,) and w_scales.shape == (group_size, N)
+    if use_recast:
+        raise NotImplementedError(
+            "int8-to-float cast before tl.dot miscompiles on the CoreX Triton"
+        )
+    if group_size == 0 or M == 0 or N == 0:
+        return group_out
+    if i_scales is None:
+        i_scales = group_list
+        w_scales = group_list
+        stride_is, stride_we, stride_wn = 1, 1, 1
+    else:
+        stride_is = i_scales.stride(0)
+        stride_we, stride_wn = w_scales.stride()
+    stride_be, stride_bn, stride_bk = group_B.stride()
+    grid = lambda meta: (triton.cdiv(N, meta["BLOCK_N"]), meta["NUM_WM"], group_size)
+    grouped_i8gemm_kernel[grid](
+        group_A,
+        group_B.transpose(1, 2),
+        group_list,
+        group_out,
+        i_scales,
+        w_scales,
+        M,
+        N,
+        K,
+        group_size,
+        *group_A.stride(),
+        stride_be,
+        stride_bk,
+        stride_bn,
+        *group_out.stride(),
+        stride_is,
+        stride_we,
+        stride_wn,
+        DEQUANT=dequant,
     )
     return group_out

@@ -129,7 +129,26 @@ def get_autotune_config_i8(pre_hook=None):
             num_warps=4,
             pre_hook=pre_hook,
         ),
+        triton.Config(
+            {"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 128, "GROUP_M": 8},
+            num_stages=3,
+            num_warps=8,
+            pre_hook=pre_hook,
+        ),
+        triton.Config(
+            {"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 64, "GROUP_M": 8},
+            num_stages=3,
+            num_warps=8,
+            pre_hook=pre_hook,
+        ),
     ]
+
+
+def _prune_i8gemm_configs(configs, named_args, **kwargs):
+    recast = kwargs["RECAST"] if "RECAST" in kwargs else named_args["RECAST"]
+    if recast:
+        return configs
+    return [config for config in configs if config.kwargs["BLOCK_N"] <= 128]
 
 
 @libentry()
@@ -747,7 +766,11 @@ def group_mm(A: torch.Tensor, B: torch.Tensor, offs: torch.Tensor) -> torch.Tens
 
 
 @libentry()
-@libtuner(configs=get_autotune_config_i8(), key=["M", "N", "K", "RECAST"])
+@libtuner(
+    configs=get_autotune_config_i8(),
+    key=["M", "N", "K", "RECAST"],
+    prune_configs_by={"early_config_prune": _prune_i8gemm_configs},
+)
 @triton.jit
 def grouped_i8gemm_kernel(
     A,

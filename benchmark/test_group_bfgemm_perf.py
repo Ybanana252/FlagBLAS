@@ -1,5 +1,6 @@
 import ctypes
 import ctypes.util
+import numpy
 import random
 from typing import Generator
 
@@ -32,7 +33,7 @@ elif IS_ILUVATAR:
             "requires FlagBLAS with an available Iluvatar backend",
             allow_module_level=True,
         )
-    from ixformer import moe_w16a16_group_gemm
+    from ixformer import moe_w16a16_group_gemm, moe_w8a8_group_gemm
 elif IS_MTHREADS:
     if not hasattr(torch, "musa") or not torch.musa.is_available():
         pytest.skip(
@@ -230,6 +231,10 @@ CUDA_R_16BF = 14
 CUBLAS_COMPUTE_32F = 0
 ACL_BF16 = 27
 ACL_INT64 = 9
+ACL_INT8 = 2
+ACL_INT32 = 3
+ACL_UINT64 = 10
+ACLNN_INT8_UNIT_SCALE = 0x3F800000
 ACL_FORMAT_ND = 2
 
 
@@ -1420,6 +1425,316 @@ class Int8GroupGemmBenchmark(GroupGemmBenchmark):
         return io_amount * 1e-9 / (latency * 1e-3)
 
 
+def ppu_int8_bf16_grouped(
+    group_A, group_B, group_list, out_int32, a_bf16=None, b_bf16=None, **kwargs
+):
+    return torch._grouped_mm(a_bf16, b_bf16, offs=group_list)
+
+
+def ppu_int8_reference(group_A, group_B, group_list, out_int32, m_list=None, **kwargs):
+    start = 0
+    for e, mg in enumerate(m_list):
+        out_int32[start : start + mg] = (
+            group_A[start : start + mg].double() @ group_B[e].double()
+        ).to(torch.int32)
+        start += mg
+    return out_int32
+
+
+class PpuInt8GroupGemmBenchmark(Int8GroupGemmBenchmark):
+    def get_input_iter(self, cur_dtype) -> Generator:
+        random.seed(SEED)
+        for k, e, n in self.shapes:
+            m_list = [random.randint(1, 4096) for _ in range(e)]
+            total_M = sum(m_list)
+            group_A = torch.randint(
+                -16, 16, (total_M, k), dtype=cur_dtype, device=self.device
+            )
+            group_B = torch.randint(
+                -16, 16, (e, k, n), dtype=cur_dtype, device=self.device
+            )
+            group_list = torch.tensor(
+                m_list, dtype=torch.int32, device=self.device
+            ).cumsum(0, dtype=torch.int32)
+            out_int32 = torch.empty(total_M, n, dtype=torch.int32, device=self.device)
+            a_bf16 = torch.randn(total_M, k, dtype=torch.bfloat16, device=self.device)
+            b_bf16 = torch.randn(e, k, n, dtype=torch.bfloat16, device=self.device)
+
+            yield group_A, group_B, group_list, out_int32, {
+                "a_bf16": a_bf16,
+                "b_bf16": b_bf16,
+                "m_list": m_list,
+                "group_size": e,
+                "M": total_M,
+                "N": n,
+                "K": k,
+            }
+
+
+def ascend_int8_gemm(
+    group_A,
+    group_B,
+    group_list,
+    group_out,
+    group_size,
+    M,
+    N,
+    K,
+    aclnn_workspace_ptr,
+    aclnn_workspace_size,
+    aclnn_executor,
+    group_out_aclnn,
+    **kwargs,
+):
+    _opapi.aclnnGroupedMatmulV5(
+        aclnn_workspace_ptr,
+        aclnn_workspace_size,
+        aclnn_executor,
+        torch.npu.current_stream()._as_parameter_,
+    )
+    return group_out_aclnn
+
+
+def ascend_gems_group_i8gemm_wrapper(
+    group_A,
+    group_B,
+    group_list,
+    group_out,
+    group_size,
+    M,
+    N,
+    K,
+    aclnn_workspace_ptr,
+    aclnn_workspace_size,
+    aclnn_executor,
+    group_out_aclnn,
+    **kwargs,
+):
+    return flag_blas.group_i8gemm(group_A, group_B, group_list, group_out)
+
+
+class AscendInt8GroupGemmBenchmark(Int8GroupGemmBenchmark):
+    def get_input_iter(self, cur_dtype) -> Generator:
+        random.seed(SEED)
+        acl_dtypes = {
+            torch.int8: ACL_INT8,
+            torch.int32: ACL_INT32,
+            torch.int64: ACL_INT64,
+            torch.uint64: ACL_UINT64,
+        }
+        for k, e, n in self.shapes:
+            m_list = [random.randint(1, 4096) for _ in range(e)]
+            total_M = sum(m_list)
+            group_A = torch.randint(
+                -16, 16, (total_M, k), dtype=cur_dtype, device=self.device
+            )
+            group_B = torch.randint(
+                -16, 16, (e, k, n), dtype=cur_dtype, device=self.device
+            )
+            group_list = torch.tensor(
+                m_list, dtype=torch.int64, device=self.device
+            ).cumsum(0)
+            unit_scale = torch.from_numpy(
+                numpy.full((e, 1, 1), ACLNN_INT8_UNIT_SCALE, dtype=numpy.uint64)
+            ).to(self.device)
+            out_aclnn = torch.empty((total_M, n), dtype=torch.int32, device=self.device)
+            group_out = torch.empty_like(out_aclnn)
+
+            acl_tensors = []
+            acl_tensor_meta = []
+            for tensor in (group_A, group_B, unit_scale, group_list, out_aclnn):
+                dims = (ctypes.c_int64 * tensor.dim())(*tensor.shape)
+                strides = (ctypes.c_int64 * tensor.dim())(*tensor.stride())
+                acl_tensor = _opapi.aclCreateTensor(
+                    dims,
+                    tensor.dim(),
+                    acl_dtypes[tensor.dtype],
+                    strides,
+                    tensor.storage_offset(),
+                    ACL_FORMAT_ND,
+                    dims,
+                    tensor.dim(),
+                    _ACL_PTR(tensor.data_ptr()),
+                )
+                if not acl_tensor:
+                    raise RuntimeError("aclCreateTensor failed.")
+                acl_tensors.append(acl_tensor)
+                acl_tensor_meta.append((dims, strides))
+
+            acl_tensor_lists = []
+            acl_tensor_list_meta = []
+            for tensor_idx in (0, 1, 2, 4):
+                tensor_array = (_ACL_PTR * 1)(acl_tensors[tensor_idx])
+                tensor_list = _opapi.aclCreateTensorList(tensor_array, 1)
+                if not tensor_list:
+                    raise RuntimeError("aclCreateTensorList failed.")
+                acl_tensor_lists.append(tensor_list)
+                acl_tensor_list_meta.append(tensor_array)
+
+            aclnn_workspace_size = ctypes.c_uint64()
+            aclnn_executor = _ACL_PTR()
+            status = _opapi.aclnnGroupedMatmulV5GetWorkspaceSize(
+                acl_tensor_lists[0],
+                acl_tensor_lists[1],
+                None,
+                acl_tensor_lists[2],
+                None,
+                None,
+                None,
+                None,
+                acl_tensors[3],
+                None,
+                None,
+                None,
+                3,
+                0,
+                0,
+                0,
+                None,
+                acl_tensor_lists[3],
+                None,
+                None,
+                ctypes.byref(aclnn_workspace_size),
+                ctypes.byref(aclnn_executor),
+            )
+            if status != 0:
+                raise RuntimeError(
+                    "aclnnGroupedMatmulV5GetWorkspaceSize failed with "
+                    f"status {status}."
+                )
+            status = _opapi.aclSetAclOpExecutorRepeatable(aclnn_executor)
+            if status != 0:
+                raise RuntimeError(
+                    f"aclSetAclOpExecutorRepeatable failed with status {status}."
+                )
+            aclnn_workspace = torch.empty(
+                aclnn_workspace_size.value,
+                dtype=torch.uint8,
+                device=self.device,
+            )
+            aclnn_workspace_ptr = (
+                _ACL_PTR(aclnn_workspace.data_ptr())
+                if aclnn_workspace_size.value
+                else None
+            )
+            yield group_A, group_B, group_list, {
+                "group_out": group_out,
+                "group_size": e,
+                "M": total_M,
+                "N": n,
+                "K": k,
+                "aclnn_workspace_ptr": aclnn_workspace_ptr,
+                "aclnn_workspace_size": aclnn_workspace_size.value,
+                "aclnn_executor": aclnn_executor,
+                "group_out_aclnn": out_aclnn,
+            }
+
+    def get_gbps(self, args, latency):
+        group_A, group_B, group_list = args[0], args[1], args[2]
+        output_size = group_A.shape[0] * group_B.shape[2] * 4
+        io_amount = (
+            shape_utils.size_in_bytes(group_A)
+            + shape_utils.size_in_bytes(group_B)
+            + shape_utils.size_in_bytes(group_list)
+            + output_size
+        )
+        return io_amount * 1e-9 / (latency * 1e-3)
+
+
+def iluvatar_int8_gemm(
+    group_A,
+    group_B,
+    group_list,
+    flag_out,
+    weight_nk=None,
+    i_scales=None,
+    w_scales=None,
+    tokens_per_experts=None,
+    out_bf16=None,
+    **kwargs,
+):
+    return moe_w8a8_group_gemm(
+        group_A,
+        weight_nk,
+        i_scales,
+        w_scales,
+        torch.bfloat16,
+        tokens_per_experts,
+        format="TN",
+        output=out_bf16,
+    )
+
+
+def iluvatar_gems_group_i8gemm_wrapper(
+    group_A, group_B, group_list, flag_out, i_scales=None, w_scales=None, **kwargs
+):
+    return flag_blas.group_i8gemm(
+        group_A, group_B, group_list, flag_out, i_scales, w_scales
+    )
+
+
+def iluvatar_int8_dequant_reference(
+    group_A, group_B, i_scales, w_scales, m_list, out_dtype
+):
+    out = torch.empty(
+        group_A.shape[0], group_B.shape[1], dtype=out_dtype, device=group_A.device
+    )
+    start = 0
+    for e, mg in enumerate(m_list):
+        acc = group_A[start : start + mg].float() @ group_B[e].float().t()
+        out[start : start + mg] = (
+            acc * i_scales[start : start + mg, None] * w_scales[e][None, :]
+        ).to(out_dtype)
+        start += mg
+    return out
+
+
+class IluvatarInt8GroupGemmBenchmark(Int8GroupGemmBenchmark):
+    def get_input_iter(self, cur_dtype) -> Generator:
+        random.seed(SEED)
+        for k, e, n in self.shapes:
+            m_list = [random.randint(1, 4096) for _ in range(e)]
+            total_M = sum(m_list)
+            group_A = torch.randint(
+                -16, 16, (total_M, k), dtype=cur_dtype, device=self.device
+            )
+            weight_nk = torch.randint(
+                -16, 16, (e, n, k), dtype=cur_dtype, device=self.device
+            )
+            group_B = weight_nk
+            tokens_per_experts = torch.tensor(m_list, dtype=torch.int32)
+            group_list = tokens_per_experts.to(self.device).cumsum(0)
+            i_scales = (
+                torch.rand(total_M, dtype=torch.float32, device=self.device) * 0.01
+            )
+            w_scales = torch.rand(e, n, dtype=torch.float32, device=self.device) * 0.01
+            out_bf16 = torch.empty(total_M, n, dtype=torch.bfloat16, device=self.device)
+            flag_out = torch.empty_like(out_bf16)
+
+            yield group_A, group_B, group_list, flag_out, {
+                "weight_nk": weight_nk,
+                "i_scales": i_scales,
+                "w_scales": w_scales,
+                "tokens_per_experts": tokens_per_experts,
+                "out_bf16": out_bf16,
+                "m_list": m_list,
+                "group_size": e,
+                "M": total_M,
+                "N": n,
+                "K": k,
+            }
+
+    def get_gbps(self, args, latency):
+        group_A, group_B, group_list, flag_out = args[:4]
+        io_amount = (
+            shape_utils.size_in_bytes(group_A)
+            + shape_utils.size_in_bytes(group_B)
+            + shape_utils.size_in_bytes(group_list)
+            + shape_utils.size_in_bytes(flag_out)
+        )
+        return io_amount * 1e-9 / (latency * 1e-3)
+
+
 @pytest.mark.group_gemm
 def test_perf_group_gemm_bf16():
     if IS_PPU:
@@ -1524,13 +1839,66 @@ def test_perf_group_gemm_bf16():
 
 @pytest.mark.group_gemm
 def test_perf_group_gemm_int8():
-    if (
-        IS_ASCEND
-        or IS_ILUVATAR
-        or IS_MTHREADS
-        or IS_PPU
-        or IS_HYGPON
-    ):
+    if IS_ASCEND:
+        bench = AscendInt8GroupGemmBenchmark(
+            op_name="group_gemm",
+            torch_op=ascend_int8_gemm,
+            gems_op=ascend_gems_group_i8gemm_wrapper,
+            dtypes=[torch.int8],
+        )
+        bench.init_user_config()
+        for cur_dtype in bench.to_bench_dtypes:
+            for A, B, group_list, kwargs in bench.get_input_iter(cur_dtype):
+                aclnn_result = ascend_int8_gemm(A, B, group_list, **kwargs)
+                gems_result = ascend_gems_group_i8gemm_wrapper(
+                    A, B, group_list, **kwargs
+                )
+                bench.validate_results(aclnn_result, gems_result, 1)
+        bench.run()
+        return
+    if IS_ILUVATAR:
+        bench = IluvatarInt8GroupGemmBenchmark(
+            op_name="group_gemm",
+            torch_op=iluvatar_int8_gemm,
+            gems_op=iluvatar_gems_group_i8gemm_wrapper,
+            dtypes=[torch.int8],
+        )
+        bench.init_user_config()
+        for cur_dtype in bench.to_bench_dtypes:
+            for A, B, group_list, flag_out, kwargs in bench.get_input_iter(cur_dtype):
+                reference = iluvatar_int8_dequant_reference(
+                    A,
+                    B,
+                    kwargs["i_scales"],
+                    kwargs["w_scales"],
+                    kwargs["m_list"],
+                    flag_out.dtype,
+                )
+                gems_result = iluvatar_gems_group_i8gemm_wrapper(
+                    A, B, group_list, flag_out, **kwargs
+                )
+                bench.validate_results(reference, gems_result, 1, tolerance=1e-2)
+        bench.run()
+        return
+    if IS_PPU:
+        bench = PpuInt8GroupGemmBenchmark(
+            op_name="group_gemm",
+            torch_op=ppu_int8_bf16_grouped,
+            gems_op=gems_group_i8gemm_wrapper,
+            dtypes=[torch.int8],
+        )
+        bench.init_user_config()
+        for cur_dtype in bench.to_bench_dtypes:
+            for A, B, group_list, out_int32, kwargs in bench.get_input_iter(cur_dtype):
+                reference = ppu_int8_reference(A, B, group_list, out_int32, **kwargs)
+                reference = reference.clone()
+                gems_result = gems_group_i8gemm_wrapper(
+                    A, B, group_list, out_int32, **kwargs
+                )
+                bench.validate_results(reference, gems_result, 1)
+        bench.run()
+        return
+    if IS_MTHREADS or IS_HYGPON:
         pytest.skip("int8 group GEMM benchmark not yet wired for this vendor")
     bench = Int8GroupGemmBenchmark(
         op_name="group_gemm",

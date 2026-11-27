@@ -17,7 +17,7 @@ from .bfgemm import bfgemm
 from .cgemm import cgemm
 from .gemv import bfgemv, fp8_gemv, hgemv, sgemv
 from .ger import cgerc, cgeru, sger
-from .group_gemm import group_bfgemm, group_hgemm, group_tf32gemm
+from .group_gemm import group_bfgemm, group_hgemm, group_i8gemm, group_tf32gemm
 from .her import cher
 from .hgemm import hgemm
 from .nrm2 import dnrm2, dznrm2, scnrm2, snrm2
@@ -41,6 +41,7 @@ __all__ = [
     "csyr",
     "group_bfgemm",
     "group_hgemm",
+    "group_i8gemm",
     "group_tf32gemm",
     "stbsv",
     "ctbsv",
