@@ -816,6 +816,12 @@ def group_tf32gemm(
     )
     return group_out
 
+def m256_tma_set_block_size_hook(nargs):
+    nargs["a_desc"].block_shape = [nargs["BLOCK_H"], nargs["BLOCK_K"]]
+    nargs["b_desc"].block_shape = [nargs["BLOCK_K"], nargs["BLOCK_N"]]
+    nargs["c_desc"].block_shape = [nargs["BLOCK_H"], nargs["BLOCK_N"]]
+
+
 group_mm_configs = runtime.get_tuned_config("group_mm")
 for config in group_mm_configs:
     config.pre_hook = matmul_tma_set_block_size_hook
@@ -934,7 +940,15 @@ def _grouped_mm_window_tma_kernel(
             tl.store(c_ptrs, c, mask=c_mask)
 
 
+group_mm_m256_configs = []
+for config in runtime.get_tuned_config("group_mm"):
+    if config.kwargs["BLOCK_M"] == 256:
+        config.pre_hook = m256_tma_set_block_size_hook
+        group_mm_m256_configs.append(config)
+
+
 @libentry()
+@libtuner(configs=group_mm_m256_configs, key=["M", "N", "K", "num_groups"])
 @triton.jit
 def _grouped_mm_m256_tma_kernel(
     a_desc,
@@ -1037,9 +1051,6 @@ def group_mm(A: torch.Tensor, B: torch.Tensor, offs: torch.Tensor) -> torch.Tens
     b_desc = TensorDescriptor(B, [num_groups * K, N], [strideBK, strideBN], dummy_block)
     c_desc = TensorDescriptor(C, C.shape, C.stride(), dummy_block)
     if num_groups == 128 and N == 384 and K >= 2048:
-        a_desc.block_shape = [128, 64]
-        b_desc.block_shape = [64, 128]
-        c_desc.block_shape = [128, 128]
         _grouped_mm_m256_tma_kernel[(num_sms,)](
             a_desc,
             b_desc,
@@ -1052,14 +1063,7 @@ def group_mm(A: torch.Tensor, B: torch.Tensor, offs: torch.Tensor) -> torch.Tens
             K,
             C.stride(0),
             C.stride(1),
-            BLOCK_M=256,
-            BLOCK_N=128,
-            BLOCK_K=64,
-            GROUP_M=8,
             BLOCK_H=128,
-            num_warps=8,
-            num_stages=4,
-            num_ctas=1,
         )
         return C
 

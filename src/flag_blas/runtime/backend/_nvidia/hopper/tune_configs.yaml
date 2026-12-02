@@ -1707,24 +1707,6 @@ group_tf32gemm:
     num_warps: 8
 
 group_mm:
-  - META: {BLOCK_M: 64, BLOCK_N: 128, BLOCK_K: 128, GROUP_M: 4}
-    num_stages: 4
-    num_warps: 4
-  - META: {BLOCK_M: 64, BLOCK_N: 256, BLOCK_K: 32, GROUP_M: 4}
-    num_stages: 4
-    num_warps: 4
-  - META: {BLOCK_M: 64, BLOCK_N: 256, BLOCK_K: 64, GROUP_M: 4}
-    num_stages: 3
-    num_warps: 4
-  - META: {BLOCK_M: 64, BLOCK_N: 512, BLOCK_K: 32, GROUP_M: 4}
-    num_stages: 4
-    num_warps: 8
-  - META: {BLOCK_M: 128, BLOCK_N: 256, BLOCK_K: 64, GROUP_M: 8}
-    num_stages: 3
-    num_warps: 8
-
-
-group_mm:
 - META:
     BLOCK_M: 128
     BLOCK_N: 256
@@ -1940,4 +1922,76 @@ group_mm:
     GROUP_M: 8
   num_warps: 8
   num_stages: 4
+  num_ctas: 1
+- META:
+    BLOCK_M: 256
+    BLOCK_N: 128
+    BLOCK_K: 64
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 2
+  num_ctas: 1
+- META:
+    BLOCK_M: 256
+    BLOCK_N: 128
+    BLOCK_K: 64
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 3
+  num_ctas: 1
+- META:
+    BLOCK_M: 256
+    BLOCK_N: 128
+    BLOCK_K: 64
+    GROUP_M: 4
+  num_warps: 8
+  num_stages: 3
+  num_ctas: 1
+- META:
+    BLOCK_M: 256
+    BLOCK_N: 128
+    BLOCK_K: 64
+    GROUP_M: 16
+  num_warps: 8
+  num_stages: 3
+  num_ctas: 1
+- META:
+    BLOCK_M: 256
+    BLOCK_N: 64
+    BLOCK_K: 64
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 3
+  num_ctas: 1
+- META:
+    BLOCK_M: 256
+    BLOCK_N: 256
+    BLOCK_K: 64
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 2
+  num_ctas: 1
+- META:
+    BLOCK_M: 256
+    BLOCK_N: 128
+    BLOCK_K: 32
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 3
+  num_ctas: 1
+- META:
+    BLOCK_M: 256
+    BLOCK_N: 128
+    BLOCK_K: 128
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 2
+  num_ctas: 1
+- META:
+    BLOCK_M: 256
+    BLOCK_N: 128
+    BLOCK_K: 64
+    GROUP_M: 8
+  num_warps: 4
+  num_stages: 3
   num_ctas: 1
