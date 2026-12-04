@@ -81,7 +81,8 @@ def run_groupedmm(dtype, tolerance):
         for A, B, group_list, group_out, kwargs in bench.get_input_iter(cur_dtype):
             torch_result = torch_grouped_mm(A, B, group_list, group_out, **kwargs)
             gems_result = flag_grouped_mm(A, B, group_list, group_out, **kwargs)
-            bench.validate_results(torch_result, gems_result, 1, tolerance=tolerance)
+            reduce_dim = kwargs["K"] if cur_dtype == torch.float32 else 1
+            bench.validate_results(torch_result, gems_result, reduce_dim, tolerance=tolerance)
     bench.run()
 
 
@@ -93,3 +94,9 @@ def test_perf_groupedmm_bf16():
 @pytest.mark.group_gemm
 def test_perf_groupedmm_fp16():
     run_groupedmm(torch.float16, 1e-1)
+
+
+@pytest.mark.group_gemm
+def test_perf_groupedmm_tf32():
+    torch.backends.cuda.matmul.allow_tf32 = True
+    run_groupedmm(torch.float32, 1e-3)

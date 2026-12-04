@@ -1050,7 +1050,7 @@ def group_mm(A: torch.Tensor, B: torch.Tensor, offs: torch.Tensor) -> torch.Tens
     a_desc = TensorDescriptor(A, A.shape, A.stride(), dummy_block)
     b_desc = TensorDescriptor(B, [num_groups * K, N], [strideBK, strideBN], dummy_block)
     c_desc = TensorDescriptor(C, C.shape, C.stride(), dummy_block)
-    if num_groups == 128 and N == 384 and K >= 2048:
+    if (num_groups == 128 and N == 384 and K >= 2048) or (A.dtype == torch.float32 and K <= 64):
         _grouped_mm_m256_tma_kernel[(num_sms,)](
             a_desc,
             b_desc,
