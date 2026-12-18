@@ -1,5 +1,6 @@
 import ctypes
 import ctypes.util
+import os
 import random
 from typing import Generator
 
@@ -7,6 +8,7 @@ import pytest
 import torch
 
 import flag_blas
+from benchmark import group_mm as _group_mm
 from benchmark.performance_utils import Benchmark
 from flag_blas.utils import shape_utils
 
@@ -22,10 +24,7 @@ if IS_ASCEND:
             "requires FlagBLAS with an available NPU backend",
             allow_module_level=True,
         )
-    from flag_blas.runtime.backend._ascend.ops.group_gemm import (
-        grouped_bfgemm_kernel,
-        grouped_bfgemm_n_chunk_kernel,
-    )
+    from flag_blas.runtime.backend._ascend.ops.group_gemm import grouped_bfgemm_kernel
 elif IS_ILUVATAR:
     if flag_blas.device != "cuda" or not torch.cuda.is_available():
         pytest.skip(
@@ -780,39 +779,11 @@ def ascend_gems_group_gemm_wrapper(
     group_out_aclnn,
     **kwargs,
 ):
-    if K == 2048 and N == 7168:
-        grouped_bfgemm_n_chunk_kernel[(num_aicores,)](
-            M,
-            N,
-            K,
-            group_A,
-            group_B,
-            group_list,
-            group_out,
-            group_size,
-            BLOCK_M=128,
-            BLOCK_N=256,
-            BLOCK_K=256,
-            num_stages=2,
-            num_warps=8,
-            unit_flag=True,
-            sync_solver=False,
+    if os.environ.get("GROUPGEMM_SMALL_M") == "1":
+        return flag_blas.group_bfgemm(
+            group_A, group_B, group_list, group_out, use_small_m=True
         )
-        return group_out
-
-    else:
-        grouped_bfgemm_kernel[(num_aicores,)](
-            M,
-            N,
-            K,
-            group_A,
-            group_B,
-            group_list,
-            group_out,
-            group_size,
-            sync_solver=False,
-        )
-        return group_out
+    return _group_mm.group_mm(group_A, group_B, group_list, group_out)
 
 
 def iluvatar_group_gemm(
@@ -842,7 +813,7 @@ def iluvatar_group_gemm(
 def iluvatar_gems_group_gemm_wrapper(
     group_A, group_B, group_list, group_out, flag_out, group_size, M, N, K, **kwargs
 ):
-    return flag_blas.group_bfgemm(group_A, group_B, group_list, flag_out)
+    return _group_mm.group_mm(group_A, group_B, group_list, flag_out)
 
 
 class IluvatarGroupGemmBenchmark(GroupGemmBenchmark):
@@ -910,7 +881,7 @@ def hygon_group_gemm(
 
 
 def hygon_gems_group_gemm_wrapper(group_A, group_B, group_list, group_out, **kwargs):
-    return flag_blas.group_bfgemm(group_A, group_B, group_list, group_out)
+    return _group_mm.group_mm(group_A, group_B, group_list, group_out)
 
 
 class HygonGroupGemmBenchmark(GroupGemmBenchmark):
@@ -1319,7 +1290,7 @@ def ppu_group_gemm(
 def ppu_gems_group_gemm_wrapper(
     group_A, group_B, group_list, group_out, flag_out, **kwargs
 ):
-    return flag_blas.group_bfgemm(group_A, group_B, group_list, flag_out)
+    return _group_mm.group_mm(group_A, group_B, group_list, flag_out)
 
 
 class PpuGroupGemmBenchmark(GroupGemmBenchmark):
