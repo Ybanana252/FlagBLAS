@@ -24,7 +24,7 @@ def torch_grouped_mm(
 def flag_grouped_mm(
     group_A, group_B, group_list, group_out, flag_out, **kwargs
 ):
-    return flag_blas.group_mm(group_A, group_B, group_list)
+    return flag_blas.group_mm(group_A, kwargs.get("flag_B", group_B), group_list)
 
 
 class GroupedMmBenchmark(GroupGemmBenchmark):
@@ -45,9 +45,13 @@ class GroupedMmBenchmark(GroupGemmBenchmark):
             ).cumsum(0, dtype=torch.int32)
             group_out = torch.empty(total_M, n, dtype=cur_dtype, device=self.device)
             flag_out = torch.empty_like(group_out)
+            flag_B = group_B
+            if cur_dtype == torch.float32:
+                flag_B = group_B.transpose(1, 2).contiguous().transpose(1, 2)
 
             yield group_A, group_B, group_list, group_out, {
                 "flag_out": flag_out,
+                "flag_B": flag_B,
                 "group_size": e,
                 "M": total_M,
                 "N": n,
