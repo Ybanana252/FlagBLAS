@@ -7,6 +7,7 @@ import pytest
 import torch
 
 import flag_blas
+from benchmark import group_mm as _group_mm
 from benchmark.performance_utils import Benchmark
 from flag_blas.utils import shape_utils
 
@@ -852,7 +853,7 @@ def iluvatar_group_gemm(
 def iluvatar_gems_group_gemm_wrapper(
     group_A, group_B, group_list, group_out, flag_out, group_size, M, N, K, **kwargs
 ):
-    return flag_blas.group_hgemm(group_A, group_B, group_list, flag_out)
+    return _group_mm.group_mm(group_A, group_B, group_list, flag_out)
 
 
 def ppu_group_gemm(
@@ -868,7 +869,7 @@ def ppu_group_gemm(
 def ppu_gems_group_gemm_wrapper(
     group_A, group_B, group_list, group_out, flag_out, **kwargs
 ):
-    return flag_blas.group_hgemm(group_A, group_B, group_list, flag_out)
+    return _group_mm.group_mm(group_A, group_B, group_list, flag_out)
 
 
 class IluvatarGroupGemmBenchmark(GroupGemmBenchmark):

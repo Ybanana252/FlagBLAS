@@ -1,5 +1,6 @@
 import ctypes
 import ctypes.util
+import os
 import random
 from typing import Generator
 
@@ -7,6 +8,7 @@ import pytest
 import torch
 
 import flag_blas
+from benchmark import group_mm as _group_mm
 from benchmark.performance_utils import Benchmark
 from flag_blas.utils import shape_utils
 
@@ -842,7 +844,7 @@ def iluvatar_group_gemm(
 def iluvatar_gems_group_gemm_wrapper(
     group_A, group_B, group_list, group_out, flag_out, group_size, M, N, K, **kwargs
 ):
-    return flag_blas.group_bfgemm(group_A, group_B, group_list, flag_out)
+    return _group_mm.group_mm(group_A, group_B, group_list, flag_out)
 
 
 class IluvatarGroupGemmBenchmark(GroupGemmBenchmark):
@@ -910,7 +912,7 @@ def hygon_group_gemm(
 
 
 def hygon_gems_group_gemm_wrapper(group_A, group_B, group_list, group_out, **kwargs):
-    return flag_blas.group_bfgemm(group_A, group_B, group_list, group_out)
+    return _group_mm.group_mm(group_A, group_B, group_list, group_out)
 
 
 class HygonGroupGemmBenchmark(GroupGemmBenchmark):
@@ -1317,7 +1319,11 @@ def ppu_group_gemm(
 def ppu_gems_group_gemm_wrapper(
     group_A, group_B, group_list, group_out, flag_out, **kwargs
 ):
-    return flag_blas.group_bfgemm(group_A, group_B, group_list, flag_out)
+    if os.environ.get("GROUPGEMM_SMALL_M") == "1":
+        return flag_blas.group_bfgemm(
+            group_A, group_B, group_list, flag_out, use_small_m=True
+        )
+    return _group_mm.group_mm(group_A, group_B, group_list, flag_out)
 
 
 class PpuGroupGemmBenchmark(GroupGemmBenchmark):

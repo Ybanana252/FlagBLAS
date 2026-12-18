@@ -106,7 +106,7 @@ def grouped_bfgemm_kernel(
         tl.store(out_ptrs, accumulator.to(group_out.dtype.element_ty), mask=out_mask)
 
 
-def group_bfgemm(group_A, group_B, group_list, group_out):
+def group_bfgemm(group_A, group_B, group_list, group_out, use_small_m=False):
     assert group_A.ndim == 2 and group_B.ndim == 3 and group_list.ndim == 1
     M, K = group_A.shape
     group_size, BK, N = group_B.shape
@@ -114,6 +114,27 @@ def group_bfgemm(group_A, group_B, group_list, group_out):
     assert group_list.numel() == group_size
     assert group_out.shape == (M, N)
     if group_size == 0 or M == 0 or N == 0:
+        return group_out
+    if use_small_m:
+        grid = lambda meta: (triton.cdiv(N, meta["BLOCK_N"]), 1, group_size)
+        kernel = (
+            grouped_masked_kernel
+            if N == 192 or 64 < K <= 384
+            else grouped_bfgemm_kernel
+        )
+        kernel[grid](
+            group_A,
+            group_B,
+            group_list,
+            group_out,
+            M,
+            N,
+            K,
+            group_size,
+            *group_A.stride(),
+            *group_B.stride(),
+            *group_out.stride(),
+        )
         return group_out
     if group_size == 512 and K == 128 and N == 2048:
         tiny = M < 16384
