@@ -34,7 +34,7 @@ def parse_output(filepath):
 
         latency_torch = float(parts[1])
         latency_gems = float(parts[2])
-        speedup = latency_torch / latency_gems
+        speedup = float(parts[3])
         tflops = float(parts[4])
         gbps_torch = float(parts[5])
         gbps_gems = float(parts[6])
