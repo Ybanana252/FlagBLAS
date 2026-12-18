@@ -455,6 +455,7 @@ def _grouped_bfgemm_window_kernel(
                 mask=out_mask,
             )
 
+
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("group_bfgemm"),
@@ -642,7 +643,7 @@ def _grouped_bfgemm_tail_kernel(
         )
 
 
-def group_bfgemm(group_A, group_B, group_list, group_out):
+def group_bfgemm(group_A, group_B, group_list, group_out, use_small_m=False):
     assert group_A.ndim == 2 and group_B.ndim == 3 and group_list.ndim == 1
     M, K = group_A.shape
     group_size, BK, N = group_B.shape
@@ -652,7 +653,7 @@ def group_bfgemm(group_A, group_B, group_list, group_out):
     if group_size == 0 or M == 0 or N == 0:
         return group_out
     if K == 96 and group_size == 128 and N == 2048:
-        grid = (triton.cdiv(N, 512), 2, group_size)
+        grid = (triton.cdiv(N, 512), 1 if use_small_m else 2, group_size)
         _grouped_bfgemm_window_kernel[grid](
             group_A,
             group_B,
@@ -674,8 +675,26 @@ def group_bfgemm(group_A, group_B, group_list, group_out):
             num_stages=2,
         )
         return group_out
-    grid = lambda meta: (triton.cdiv(N, meta["BLOCK_N"]), meta["NUM_WM"], group_size)
-    if K == 2048 and (
+    grid = lambda meta: (
+        triton.cdiv(N, meta["BLOCK_N"]),
+        1 if use_small_m else meta["NUM_WM"],
+        group_size,
+    )
+    if use_small_m:
+        grouped_bfgemm_kernel[grid](
+            group_A,
+            group_B,
+            group_list,
+            group_out,
+            M,
+            N,
+            K,
+            group_size,
+            *group_A.stride(),
+            *group_B.stride(),
+            *group_out.stride(),
+        )
+    elif K == 2048 and (
         (N in (768, 1024) and group_size == 128)
         or (N == 1536 and group_size in (32, 64, 128))
         or (N == 256 and group_size == 512)
@@ -762,7 +781,7 @@ def group_bfgemm(group_A, group_B, group_list, group_out):
         )
     tail_grid = lambda meta: (
         triton.cdiv(N, meta["BLOCK_N"]),
-        triton.cdiv(256, meta["BLOCK_M"]),
+        1 if use_small_m else triton.cdiv(256, meta["BLOCK_M"]),
     )
     _grouped_bfgemm_tail_kernel[tail_grid](
         group_A,
@@ -1311,11 +1330,11 @@ def group_hgemm(group_A, group_B, group_list, group_out):
         (N in (192, 768) and group_size == 128)
         or (N == 1024 and group_size in (64, 128))
         or (N == 1536 and group_size in (64, 128))
-        or (N in (128, 256) and group_size == 512)
+        or (N == 256 and group_size == 512)
     ):
-        block_m = 128 if N in (128, 192) else 256
-        block_n = 64 if N == 192 else (128 if N == 128 else 256)
-        block_k = 32 if N == 128 else 64
+        block_m = 128 if N == 192 else 256
+        block_n = 64 if N == 192 else 256
+        block_k = 64
         pipe_stages = 2 if N in (192, 768, 256) else 1
         max_tiles = triton.cdiv(M, block_m) + group_size - 1
         schedule = torch.empty(
