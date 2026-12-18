@@ -5,7 +5,6 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 
 from flag_blas import runtime
 from flag_blas.ops.level3.group_gemm import (
-    get_autotune_config,
     grouped_bfgemm_kernel,
     grouped_hgemm_kernel,
     grouped_launch,
@@ -622,80 +621,6 @@ def grouped_tf32gemm_small_m_tma_kernel(
         tile_idx += total_grid
 
 
-@libentry()
-@libtuner(
-    configs=get_autotune_config(matmul_tma_set_block_size_hook), key=["M", "N", "K"]
-)
-@triton.jit
-def grouped_mm_tma_kernel(
-    a_desc,
-    b_desc,
-    c_desc,
-    C,
-    offs,
-    num_groups: tl.constexpr,
-    M,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    stride_cm: tl.constexpr,
-    stride_cn: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    GROUP_M: tl.constexpr,
-):
-    total_grid = tl.num_programs(axis=0)
-    tile_idx = tl.program_id(axis=0)
-    num_n_tiles = tl.cdiv(N, BLOCK_N)
-    last_problem_end = 0
-    group_start = 0
-    group_end = 0
-
-    for group_idx in tl.range(num_groups):
-        group_end = tl.load(offs + group_idx).to(tl.int32)
-        m = group_end - group_start
-        num_m_tiles = tl.cdiv(m, BLOCK_M)
-        num_tiles = num_m_tiles * num_n_tiles
-
-        current_problem_end = last_problem_end + num_tiles
-        if tile_idx >= last_problem_end and tile_idx < current_problem_end:
-            loop_count = (current_problem_end - tile_idx + total_grid - 1) // total_grid
-            for _ in tl.range(loop_count):
-                tile_idx_in_gemm = tile_idx - last_problem_end
-                tile_m_idx, tile_n_idx = grouped_launch(
-                    tile_idx_in_gemm, m, N, BLOCK_M, BLOCK_N, GROUP_M
-                )
-
-                offs_am = group_start + tile_m_idx * BLOCK_M
-                offs_bn = tile_n_idx * BLOCK_N
-                offs_bk = group_idx * K
-
-                accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-
-                for k in tl.range(0, tl.cdiv(K, BLOCK_K)):
-                    a = a_desc.load([offs_am, k * BLOCK_K])
-                    b = b_desc.load([offs_bk + k * BLOCK_K, offs_bn])
-                    accumulator = tl.dot(a, b, acc=accumulator, allow_tf32=False)
-
-                c = accumulator.to(c_desc.dtype)
-
-                if offs_am + BLOCK_M <= group_end:
-                    c_desc.store([offs_am, offs_bn], c)
-                else:
-                    offs_cm = offs_am + tl.arange(0, BLOCK_M)
-                    offs_cn = offs_bn + tl.arange(0, BLOCK_N)
-                    c_ptrs = (
-                        C + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
-                    )
-                    c_mask = (offs_cm[:, None] < group_end) & (offs_cn[None, :] < N)
-                    tl.store(c_ptrs, c, mask=c_mask)
-
-                tile_idx += total_grid
-
-        last_problem_end = current_problem_end
-        group_start = group_end
-
-
 def group_bfgemm(
     group_out,
     d_a_ptrs,
@@ -891,14 +816,374 @@ def group_tf32gemm(
     return group_out
 
 
+def m256_tma_set_block_size_hook(nargs):
+    nargs["a_desc"].block_shape = [nargs["BLOCK_H"], nargs["BLOCK_K"]]
+    nargs["b_desc"].block_shape = [nargs["BLOCK_K"], nargs["BLOCK_N"]]
+    nargs["c_desc"].block_shape = [nargs["BLOCK_H"], nargs["BLOCK_N"]]
+
+
+group_mm_configs = runtime.get_tuned_config("group_mm")
+for config in group_mm_configs:
+    config.pre_hook = matmul_tma_set_block_size_hook
+
+
+@libentry()
+@libtuner(configs=group_mm_configs, key=["M", "N", "K", "num_groups"])
+@triton.jit
+def _grouped_mm_persistent_tma_kernel(
+    a_desc,
+    b_desc,
+    c_desc,
+    C,
+    offs,
+    num_groups: tl.constexpr,
+    M,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    stride_cm: tl.constexpr,
+    stride_cn: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+):
+    total_grid = tl.num_programs(axis=0)
+    tile_idx = tl.program_id(axis=0)
+    num_n_tiles = tl.cdiv(N, BLOCK_N)
+    last_problem_end = 0
+    group_start = 0
+
+    for group_idx in tl.range(num_groups):
+        group_end = tl.load(offs + group_idx).to(tl.int32)
+        group_m = group_end - group_start
+        num_m_tiles = tl.cdiv(group_m, BLOCK_M)
+        num_tiles = num_m_tiles * num_n_tiles
+        current_problem_end = last_problem_end + num_tiles
+        if tile_idx >= last_problem_end and tile_idx < current_problem_end:
+            loop_count = (current_problem_end - tile_idx + total_grid - 1) // total_grid
+            for _ in tl.range(loop_count):
+                tile_idx_in_gemm = tile_idx - last_problem_end
+                tile_m_idx, tile_n_idx = grouped_launch(
+                    tile_idx_in_gemm, group_m, N, BLOCK_M, BLOCK_N, GROUP_M
+                )
+                offs_am = group_start + tile_m_idx * BLOCK_M
+                offs_bn = tile_n_idx * BLOCK_N
+                offs_bk = group_idx * K
+                accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+                for k in tl.range(0, tl.cdiv(K, BLOCK_K)):
+                    a = a_desc.load([offs_am, k * BLOCK_K])
+                    b = b_desc.load([offs_bk + k * BLOCK_K, offs_bn])
+                    accumulator = tl.dot(a, b, acc=accumulator, allow_tf32=True)
+                c = accumulator.to(c_desc.dtype)
+                if offs_am + BLOCK_M <= group_end:
+                    c_desc.store([offs_am, offs_bn], c)
+                else:
+                    offs_cm = offs_am.to(tl.int64) + tl.arange(0, BLOCK_M)
+                    offs_cn = offs_bn + tl.arange(0, BLOCK_N)
+                    c_ptrs = C + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
+                    c_mask = (offs_cm[:, None] < group_end) & (offs_cn[None, :] < N)
+                    tl.store(c_ptrs, c, mask=c_mask)
+                tile_idx += total_grid
+        last_problem_end = current_problem_end
+        group_start = group_end
+
+
+@libentry()
+@libtuner(configs=group_mm_configs, key=["M", "N", "K", "num_groups"])
+@triton.jit
+def _grouped_mm_window_tma_kernel(
+    a_desc,
+    b_desc,
+    c_desc,
+    C,
+    offs,
+    num_groups: tl.constexpr,
+    M,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    stride_cm: tl.constexpr,
+    stride_cn: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+):
+    worker = tl.program_id(0)
+    num_workers = tl.num_programs(0)
+    group_idx = tl.program_id(1)
+    group_end = tl.load(offs + group_idx).to(tl.int32)
+    group_start = tl.load(offs + group_idx - 1, mask=group_idx > 0, other=0).to(tl.int32)
+    group_m = group_end - group_start
+    num_m_tiles = tl.cdiv(group_m, BLOCK_M)
+    num_n_tiles = tl.cdiv(N, BLOCK_N)
+    num_tiles = num_m_tiles * num_n_tiles
+    for tile_idx in tl.range(worker, num_tiles, num_workers, num_stages=1):
+        tile_m_idx, tile_n_idx = grouped_launch(
+            tile_idx, group_m, N, BLOCK_M, BLOCK_N, GROUP_M
+        )
+        offs_am = group_start + tile_m_idx * BLOCK_M
+        offs_bn = tile_n_idx * BLOCK_N
+        offs_bk = group_idx * K
+        accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for k in tl.range(0, tl.cdiv(K, BLOCK_K)):
+            a = a_desc.load([offs_am, k * BLOCK_K])
+            b = b_desc.load([offs_bk + k * BLOCK_K, offs_bn])
+            accumulator = tl.dot(a, b, acc=accumulator, allow_tf32=True)
+        c = accumulator.to(c_desc.dtype)
+        if offs_am + BLOCK_M <= group_end:
+            c_desc.store([offs_am, offs_bn], c)
+        else:
+            offs_cm = offs_am.to(tl.int64) + tl.arange(0, BLOCK_M)
+            offs_cn = offs_bn + tl.arange(0, BLOCK_N)
+            c_ptrs = C + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
+            c_mask = (offs_cm[:, None] < group_end) & (offs_cn[None, :] < N)
+            tl.store(c_ptrs, c, mask=c_mask)
+
+
+group_mm_m256_configs = []
+for config in runtime.get_tuned_config("group_mm"):
+    if config.kwargs["BLOCK_M"] == 256:
+        config.pre_hook = m256_tma_set_block_size_hook
+        group_mm_m256_configs.append(config)
+
+
+@libentry()
+@libtuner(configs=group_mm_m256_configs, key=["M", "N", "K", "num_groups"])
+@triton.jit
+def _grouped_mm_m256_tma_kernel(
+    a_desc,
+    b_desc,
+    c_desc,
+    C,
+    offs,
+    num_groups: tl.constexpr,
+    M,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    stride_cm: tl.constexpr,
+    stride_cn: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    total_grid = tl.num_programs(axis=0)
+    tile_idx = tl.program_id(axis=0)
+    num_n_tiles = tl.cdiv(N, BLOCK_N)
+    last_problem_end = 0
+    group_start = 0
+    for group_idx in tl.range(num_groups):
+        group_end = tl.load(offs + group_idx).to(tl.int32)
+        group_m = group_end - group_start
+        num_m_tiles = tl.cdiv(group_m, BLOCK_M)
+        num_tiles = num_m_tiles * num_n_tiles
+        current_problem_end = last_problem_end + num_tiles
+        if tile_idx >= last_problem_end and tile_idx < current_problem_end:
+            loop_count = (current_problem_end - tile_idx + total_grid - 1) // total_grid
+            for _ in tl.range(loop_count):
+                tile_idx_in_gemm = tile_idx - last_problem_end
+                tile_m_idx, tile_n_idx = grouped_launch(
+                    tile_idx_in_gemm, group_m, N, BLOCK_M, BLOCK_N, GROUP_M
+                )
+                offs_am = group_start + tile_m_idx * BLOCK_M
+                offs_am_hi = offs_am + BLOCK_H
+                offs_bn = tile_n_idx * BLOCK_N
+                offs_bk = group_idx * K
+                acc_lo = tl.zeros((BLOCK_H, BLOCK_N), dtype=tl.float32)
+                acc_hi = tl.zeros((BLOCK_H, BLOCK_N), dtype=tl.float32)
+                for k in tl.range(0, tl.cdiv(K, BLOCK_K)):
+                    a_lo = a_desc.load([offs_am, k * BLOCK_K])
+                    a_hi = a_desc.load([offs_am_hi, k * BLOCK_K])
+                    b = b_desc.load([offs_bk + k * BLOCK_K, offs_bn])
+                    acc_lo = tl.dot(a_lo, b, acc=acc_lo, allow_tf32=True)
+                    acc_hi = tl.dot(a_hi, b, acc=acc_hi, allow_tf32=True)
+                c_lo = acc_lo.to(c_desc.dtype)
+                c_hi = acc_hi.to(c_desc.dtype)
+                if offs_am + BLOCK_M <= group_end:
+                    c_desc.store([offs_am, offs_bn], c_lo)
+                    c_desc.store([offs_am_hi, offs_bn], c_hi)
+                else:
+                    offs_cm = offs_am.to(tl.int64) + tl.arange(0, BLOCK_H)
+                    offs_cm_hi = offs_am_hi.to(tl.int64) + tl.arange(0, BLOCK_H)
+                    offs_cn = offs_bn + tl.arange(0, BLOCK_N)
+                    c_ptrs = C + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
+                    c_ptrs_hi = C + stride_cm * offs_cm_hi[:, None] + stride_cn * offs_cn[None, :]
+                    c_mask = (offs_cm[:, None] < group_end) & (offs_cn[None, :] < N)
+                    c_mask_hi = (offs_cm_hi[:, None] < group_end) & (offs_cn[None, :] < N)
+                    tl.store(c_ptrs, c_lo, mask=c_mask)
+                    tl.store(c_ptrs_hi, c_hi, mask=c_mask_hi)
+                tile_idx += total_grid
+        last_problem_end = current_problem_end
+        group_start = group_end
+
+
+def tf32_tma_set_block_size_hook(nargs):
+    nargs["a_desc"].block_shape = [nargs["BLOCK_M"], nargs["BLOCK_K"]]
+    nargs["b_desc"].block_shape = [nargs["BLOCK_N"], nargs["BLOCK_K"]]
+    nargs["c_desc"].block_shape = [nargs["BLOCK_M"], nargs["BLOCK_N"]]
+
+
+group_mm_tf32_configs = []
+for config in runtime.get_tuned_config("group_tf32gemm"):
+    tf32_config = triton.Config(
+        dict(config.kwargs),
+        num_warps=config.num_warps,
+        num_stages=config.num_stages,
+        num_ctas=config.num_ctas,
+    )
+    tf32_config.pre_hook = tf32_tma_set_block_size_hook
+    group_mm_tf32_configs.append(tf32_config)
+
+
+def _prune_tf32_configs(configs, named_args, **kwargs):
+    if named_args["K"] <= 64:
+        return [config for config in configs if config.kwargs["BLOCK_K"] <= 32]
+    return configs
+
+
+@libentry()
+@libtuner(
+    configs=group_mm_tf32_configs,
+    key=["M", "N", "K", "num_groups"],
+    prune_configs_by={"early_config_prune": _prune_tf32_configs},
+)
+@triton.jit
+def _grouped_mm_tf32_persistent_tma_kernel(
+    a_desc,
+    b_desc,
+    c_desc,
+    C,
+    offs,
+    num_groups: tl.constexpr,
+    M,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    stride_cm: tl.constexpr,
+    stride_cn: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+):
+    total_grid = tl.num_programs(axis=0)
+    tile_idx = tl.program_id(axis=0)
+    num_n_tiles = tl.cdiv(N, BLOCK_N)
+    last_problem_end = 0
+    group_start = 0
+    for group_idx in tl.range(num_groups):
+        group_end = tl.load(offs + group_idx).to(tl.int32)
+        group_m = group_end - group_start
+        num_m_tiles = tl.cdiv(group_m, BLOCK_M)
+        num_tiles = num_m_tiles * num_n_tiles
+        current_problem_end = last_problem_end + num_tiles
+        if tile_idx >= last_problem_end and tile_idx < current_problem_end:
+            loop_count = (current_problem_end - tile_idx + total_grid - 1) // total_grid
+            for _ in tl.range(loop_count):
+                tile_idx_in_gemm = tile_idx - last_problem_end
+                tile_m_idx, tile_n_idx = grouped_launch(
+                    tile_idx_in_gemm, group_m, N, BLOCK_M, BLOCK_N, GROUP_M
+                )
+                offs_am = group_start + tile_m_idx * BLOCK_M
+                offs_bn = tile_n_idx * BLOCK_N
+                offs_bk = group_idx * N
+                accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+                for k in tl.range(0, tl.cdiv(K, BLOCK_K)):
+                    a = a_desc.load([offs_am, k * BLOCK_K])
+                    b = b_desc.load([offs_bk + offs_bn, k * BLOCK_K])
+                    accumulator = tl.dot(
+                        a, b.T, acc=accumulator, out_dtype=tl.float32, input_precision="tf32"
+                    )
+                c = accumulator.to(c_desc.dtype)
+                if offs_am + BLOCK_M <= group_end:
+                    c_desc.store([offs_am, offs_bn], c)
+                else:
+                    offs_cm = offs_am.to(tl.int64) + tl.arange(0, BLOCK_M)
+                    offs_cn = offs_bn + tl.arange(0, BLOCK_N)
+                    c_ptrs = C + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
+                    c_mask = (offs_cm[:, None] < group_end) & (offs_cn[None, :] < N)
+                    tl.store(c_ptrs, c, mask=c_mask)
+                tile_idx += total_grid
+        last_problem_end = current_problem_end
+        group_start = group_end
+
+
+@libentry()
+@triton.jit
+def _grouped_mm_tf32_m256_tma_kernel(
+    a_desc,
+    b_desc,
+    c_desc,
+    C,
+    offs,
+    num_groups: tl.constexpr,
+    M,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    stride_cm: tl.constexpr,
+    stride_cn: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    total_grid = tl.num_programs(axis=0)
+    tile_idx = tl.program_id(axis=0)
+    num_n_tiles = tl.cdiv(N, BLOCK_N)
+    last_problem_end = 0
+    group_start = 0
+    for group_idx in tl.range(num_groups):
+        group_end = tl.load(offs + group_idx).to(tl.int32)
+        group_m = group_end - group_start
+        num_m_tiles = tl.cdiv(group_m, BLOCK_M)
+        num_tiles = num_m_tiles * num_n_tiles
+        current_problem_end = last_problem_end + num_tiles
+        if tile_idx >= last_problem_end and tile_idx < current_problem_end:
+            loop_count = (current_problem_end - tile_idx + total_grid - 1) // total_grid
+            for _ in tl.range(loop_count):
+                tile_idx_in_gemm = tile_idx - last_problem_end
+                tile_m_idx, tile_n_idx = grouped_launch(
+                    tile_idx_in_gemm, group_m, N, BLOCK_M, BLOCK_N, GROUP_M
+                )
+                offs_am = group_start + tile_m_idx * BLOCK_M
+                offs_am_hi = offs_am + BLOCK_H
+                offs_bn = tile_n_idx * BLOCK_N
+                offs_bk = group_idx * N
+                acc_lo = tl.zeros((BLOCK_H, BLOCK_N), dtype=tl.float32)
+                acc_hi = tl.zeros((BLOCK_H, BLOCK_N), dtype=tl.float32)
+                for k in tl.range(0, tl.cdiv(K, BLOCK_K)):
+                    a_lo = a_desc.load([offs_am, k * BLOCK_K])
+                    a_hi = a_desc.load([offs_am_hi, k * BLOCK_K])
+                    b = b_desc.load([offs_bk + offs_bn, k * BLOCK_K])
+                    acc_lo = tl.dot(a_lo, b.T, acc=acc_lo, input_precision="tf32")
+                    acc_hi = tl.dot(a_hi, b.T, acc=acc_hi, input_precision="tf32")
+                c_lo = acc_lo.to(c_desc.dtype)
+                c_hi = acc_hi.to(c_desc.dtype)
+                if offs_am + BLOCK_M <= group_end:
+                    c_desc.store([offs_am, offs_bn], c_lo)
+                    c_desc.store([offs_am_hi, offs_bn], c_hi)
+                else:
+                    offs_cm = offs_am.to(tl.int64) + tl.arange(0, BLOCK_H)
+                    offs_cm_hi = offs_am_hi.to(tl.int64) + tl.arange(0, BLOCK_H)
+                    offs_cn = offs_bn + tl.arange(0, BLOCK_N)
+                    c_ptrs = C + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
+                    c_ptrs_hi = C + stride_cm * offs_cm_hi[:, None] + stride_cn * offs_cn[None, :]
+                    c_mask = (offs_cm[:, None] < group_end) & (offs_cn[None, :] < N)
+                    c_mask_hi = (offs_cm_hi[:, None] < group_end) & (offs_cn[None, :] < N)
+                    tl.store(c_ptrs, c_lo, mask=c_mask)
+                    tl.store(c_ptrs_hi, c_hi, mask=c_mask_hi)
+                tile_idx += total_grid
+        last_problem_end = current_problem_end
+        group_start = group_end
+
+
 def group_mm(A: torch.Tensor, B: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
     assert A.dim() == 2
     assert B.dim() == 3
     M, K = A.shape
-
     num_groups, _BK, N = B.shape
     strideBK, strideBN = B.stride(1), B.stride(2)
-
     assert num_groups == offs.numel()
     num_sms = torch.cuda.get_device_properties("cuda").multi_processor_count
     C = A.new_empty(M, N)
@@ -921,12 +1206,73 @@ def group_mm(A: torch.Tensor, B: torch.Tensor, offs: torch.Tensor) -> torch.Tens
         )
         return C
 
+    tf32_pretransposed = (
+        A.dtype == torch.float32
+        and B.stride(0) == K * N
+        and B.stride(1) == 1
+        and B.stride(2) == K
+    )
+    if tf32_pretransposed:
+        dummy_block = [1, 1]
+        a_desc = TensorDescriptor(A, A.shape, A.stride(), dummy_block)
+        b_desc = TensorDescriptor(B, [num_groups * N, K], [B.stride(2), B.stride(1)], dummy_block)
+        c_desc = TensorDescriptor(C, C.shape, C.stride(), dummy_block)
+        if K > 512:
+            a_desc.block_shape = [128, 32]
+            b_desc.block_shape = [128, 32]
+            c_desc.block_shape = [128, 128]
+            _grouped_mm_tf32_m256_tma_kernel[(num_sms,)](
+                a_desc, b_desc, c_desc, C, offs, num_groups, M, N, K,
+                C.stride(0), C.stride(1),
+                BLOCK_M=256, BLOCK_N=128, BLOCK_K=32, GROUP_M=8, BLOCK_H=128,
+                num_warps=8, num_stages=3,
+            )
+        else:
+            _grouped_mm_tf32_persistent_tma_kernel[(num_sms,)](
+                a_desc, b_desc, c_desc, C, offs, num_groups, M, N, K,
+                C.stride(0), C.stride(1),
+            )
+        return C
+
     dummy_block = [1, 1]
     a_desc = TensorDescriptor(A, A.shape, A.stride(), dummy_block)
     b_desc = TensorDescriptor(B, [num_groups * K, N], [strideBK, strideBN], dummy_block)
     c_desc = TensorDescriptor(C, C.shape, C.stride(), dummy_block)
+    if (num_groups == 128 and N == 384 and K >= 2048) or (A.dtype == torch.float32 and K <= 64) or 512 < K <= 768:
+        _grouped_mm_m256_tma_kernel[(num_sms,)](
+            a_desc,
+            b_desc,
+            c_desc,
+            C,
+            offs,
+            num_groups,
+            M,
+            N,
+            K,
+            C.stride(0),
+            C.stride(1),
+            BLOCK_H=128,
+        )
+        return C
 
-    grouped_mm_tma_kernel[(num_sms,)](
+    if K <= 512:
+        grid = lambda meta: (4 * triton.cdiv(N, meta["BLOCK_N"]), num_groups)
+        _grouped_mm_window_tma_kernel[grid](
+            a_desc,
+            b_desc,
+            c_desc,
+            C,
+            offs,
+            num_groups,
+            M,
+            N,
+            K,
+            C.stride(0),
+            C.stride(1),
+        )
+        return C
+
+    _grouped_mm_persistent_tma_kernel[(num_sms,)](
         a_desc,
         b_desc,
         c_desc,
@@ -939,5 +1285,4 @@ def group_mm(A: torch.Tensor, B: torch.Tensor, offs: torch.Tensor) -> torch.Tens
         C.stride(0),
         C.stride(1),
     )
-
     return C
