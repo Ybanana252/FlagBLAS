@@ -3343,3 +3343,218 @@ bfgemv_t_medium_skinny_ascend:
   - META: {BLOCK_SIZE_M: 256, BLOCK_SIZE_K: 32}
     num_warps: 1
     num_stages: 2
+
+group_mm:
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 256
+    BLOCK_K: 256
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 2
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 256
+    BLOCK_K: 256
+    GROUP_M: 2
+  num_warps: 8
+  num_stages: 2
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 256
+    BLOCK_K: 256
+    GROUP_M: 4
+  num_warps: 8
+  num_stages: 2
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 256
+    BLOCK_K: 64
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 2
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 256
+    BLOCK_K: 128
+    GROUP_M: 1
+  num_warps: 8
+  num_stages: 1
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 256
+    BLOCK_K: 128
+    GROUP_M: 2
+  num_warps: 8
+  num_stages: 1
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 256
+    BLOCK_K: 128
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 2
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 128
+    BLOCK_K: 256
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 2
+- META:
+    BLOCK_M: 256
+    BLOCK_N: 128
+    BLOCK_K: 64
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 2
+- META:
+    BLOCK_M: 256
+    BLOCK_N: 128
+    BLOCK_K: 128
+    GROUP_M: 4
+  num_warps: 8
+  num_stages: 2
+- META:
+    BLOCK_M: 64
+    BLOCK_N: 128
+    BLOCK_K: 64
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 2
+  kernels:
+  - persistent
+  - window
+  - m256
+  - fulltail
+  - epc
+- META:
+    BLOCK_M: 64
+    BLOCK_N: 256
+    BLOCK_K: 64
+    GROUP_M: 4
+  num_warps: 8
+  num_stages: 3
+  kernels:
+  - persistent
+  - window
+  - m256
+  - fulltail
+  - epc
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 128
+    BLOCK_K: 32
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 2
+  kernels:
+  - persistent
+  - window
+  - m256
+  - fulltail
+  - epc
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 128
+    BLOCK_K: 64
+    GROUP_M: 1
+  num_warps: 8
+  num_stages: 2
+  kernels:
+  - persistent
+  - window
+  - m256
+  - fulltail
+  - epc
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 128
+    BLOCK_K: 64
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 3
+  kernels:
+  - persistent
+  - window
+  - m256
+  - fulltail
+  - epc
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 128
+    BLOCK_K: 128
+    GROUP_M: 16
+  num_warps: 8
+  num_stages: 2
+  kernels:
+  - persistent
+  - window
+  - m256
+  - fulltail
+  - epc
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 256
+    BLOCK_K: 64
+    GROUP_M: 4
+  num_warps: 8
+  num_stages: 2
+  kernels:
+  - persistent
+  - window
+  - m256
+  - fulltail
+  - epc
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 256
+    BLOCK_K: 64
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 3
+  kernels:
+  - persistent
+  - window
+  - m256
+  - fulltail
+  - epc
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 256
+    BLOCK_K: 128
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 2
+  kernels:
+  - persistent
+  - window
+  - m256
+  - fulltail
+  - epc
+- META:
+    BLOCK_M: 256
+    BLOCK_N: 128
+    BLOCK_K: 64
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 2
+  kernels:
+  - persistent
+  - window
+  - m256
+  - fulltail
+  - epc
+- META:
+    BLOCK_M: 256
+    BLOCK_N: 128
+    BLOCK_K: 128
+    GROUP_M: 4
+  num_warps: 8
+  num_stages: 2
+  kernels:
+  - persistent
+  - window
+  - m256
+  - fulltail
+  - epc
