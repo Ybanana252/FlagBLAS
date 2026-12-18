@@ -1325,6 +1325,10 @@ def ppu_group_gemm(
 def ppu_gems_group_gemm_wrapper(
     group_A, group_B, group_list, group_out, flag_out, **kwargs
 ):
+    if os.environ.get("GROUPGEMM_SMALL_M") == "1":
+        return flag_blas.group_bfgemm(
+            group_A, group_B, group_list, flag_out, use_small_m=True
+        )
     return _group_mm.group_mm(group_A, group_B, group_list, flag_out)
 
 

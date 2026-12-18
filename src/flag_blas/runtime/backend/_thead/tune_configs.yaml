@@ -673,3 +673,260 @@ thead_l1_update_paired_strided_equal:
   - META: {BLOCK: 512, CAP: 128, LOOP_UNROLL: 2, REGISTER_PREFETCH: true}
     num_warps: 2
     num_stages: 1
+
+group_mm:
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 256
+    BLOCK_K: 64
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 3
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 128
+    BLOCK_K: 64
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 3
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 128
+    BLOCK_K: 64
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 4
+- META:
+    BLOCK_M: 64
+    BLOCK_N: 128
+    BLOCK_K: 64
+    GROUP_M: 8
+  num_warps: 4
+  num_stages: 3
+- META:
+    BLOCK_M: 64
+    BLOCK_N: 64
+    BLOCK_K: 64
+    GROUP_M: 8
+  num_warps: 4
+  num_stages: 4
+- META:
+    BLOCK_M: 256
+    BLOCK_N: 128
+    BLOCK_K: 32
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 3
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 256
+    BLOCK_K: 32
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 5
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 256
+    BLOCK_K: 32
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 4
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 256
+    BLOCK_K: 32
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 6
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 128
+    BLOCK_K: 32
+    GROUP_M: 8
+  num_warps: 4
+  num_stages: 3
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 128
+    BLOCK_K: 32
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 4
+- META:
+    BLOCK_M: 64
+    BLOCK_N: 64
+    BLOCK_K: 32
+    GROUP_M: 8
+  num_warps: 4
+  num_stages: 6
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 256
+    BLOCK_K: 64
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 2
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 64
+    BLOCK_K: 64
+    GROUP_M: 8
+  num_warps: 4
+  num_stages: 3
+- META:
+    BLOCK_M: 256
+    BLOCK_N: 128
+    BLOCK_K: 64
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 2
+- META:
+    BLOCK_M: 256
+    BLOCK_N: 128
+    BLOCK_K: 128
+    GROUP_M: 4
+  num_warps: 8
+  num_stages: 2
+- META:
+    BLOCK_M: 64
+    BLOCK_N: 128
+    BLOCK_K: 64
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 2
+  kernels:
+  - persistent
+  - window
+  - m256
+  - fulltail
+  - epc
+- META:
+    BLOCK_M: 64
+    BLOCK_N: 256
+    BLOCK_K: 64
+    GROUP_M: 4
+  num_warps: 8
+  num_stages: 3
+  kernels:
+  - persistent
+  - window
+  - m256
+  - fulltail
+  - epc
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 128
+    BLOCK_K: 32
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 2
+  kernels:
+  - persistent
+  - window
+  - m256
+  - fulltail
+  - epc
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 128
+    BLOCK_K: 64
+    GROUP_M: 1
+  num_warps: 8
+  num_stages: 2
+  kernels:
+  - persistent
+  - window
+  - m256
+  - fulltail
+  - epc
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 128
+    BLOCK_K: 64
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 3
+  kernels:
+  - persistent
+  - window
+  - m256
+  - fulltail
+  - epc
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 128
+    BLOCK_K: 128
+    GROUP_M: 16
+  num_warps: 8
+  num_stages: 2
+  kernels:
+  - persistent
+  - window
+  - m256
+  - fulltail
+  - epc
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 256
+    BLOCK_K: 64
+    GROUP_M: 4
+  num_warps: 8
+  num_stages: 2
+  kernels:
+  - persistent
+  - window
+  - m256
+  - fulltail
+  - epc
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 256
+    BLOCK_K: 64
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 3
+  kernels:
+  - persistent
+  - window
+  - m256
+  - fulltail
+  - epc
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 256
+    BLOCK_K: 128
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 2
+  kernels:
+  - persistent
+  - window
+  - m256
+  - fulltail
+  - epc
+- META:
+    BLOCK_M: 256
+    BLOCK_N: 128
+    BLOCK_K: 64
+    GROUP_M: 8
+  num_warps: 8
+  num_stages: 2
+  kernels:
+  - persistent
+  - window
+  - m256
+  - fulltail
+  - epc
+- META:
+    BLOCK_M: 256
+    BLOCK_N: 128
+    BLOCK_K: 128
+    GROUP_M: 4
+  num_warps: 8
+  num_stages: 2
+  kernels:
+  - persistent
+  - window
+  - m256
+  - fulltail
+  - epc
