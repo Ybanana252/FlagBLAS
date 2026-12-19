@@ -22,7 +22,6 @@ import flag_blas
 from benchmark.attri_util import BenchmarkMetrics, BenchmarkResult
 from benchmark.conftest import Config, emit_record_logger
 
-
 _PROJECT = Path(__file__).resolve().parents[1]
 _BASE = Path(__file__).resolve().parent / "baselines"
 _CASE_FIELDS = (
@@ -67,7 +66,7 @@ class HygonGroupGemmReference:
 
         relative = os.environ.get(
             "FLAGBLAS_GROUP_GEMM_REFERENCE_FILE",
-            "benchmark/baselines/h100_groupgemm.json",
+            "benchmark/baselines/h100_l3.json",
         )
         self.path = _PROJECT / relative
         self.baseline_id = self.path.stem
@@ -97,6 +96,8 @@ class HygonGroupGemmReference:
             if any(not math.isfinite(value) or value <= 0 for value in row.values()):
                 raise ValueError(f"Invalid H100 GroupGEMM reference performance: {key}")
             self.cases[key] = row
+        if not self.cases:
+            raise ValueError("H100 GroupGEMM baseline has no matching cases")
         self.hardware = json.loads((_BASE / "hardware.json").read_text())["hygon"]
 
     @staticmethod
@@ -136,9 +137,7 @@ class HygonGroupGemmReference:
     def nvidia_utilizations(self, compute_dtype, saved):
         if saved is None:
             return None, None
-        tensor_peak = self.hardware[_RESOURCES[compute_dtype]][
-            "h100_theoretical_dense"
-        ]
+        tensor_peak = self.hardware[_RESOURCES[compute_dtype]]["h100_theoretical_dense"]
         memory_peak = self.hardware["memory"]["h100_theoretical"]
         return saved["tflops"] / tensor_peak, saved["gbps"] / (memory_peak * 1000)
 
